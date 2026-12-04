@@ -36,6 +36,10 @@ import emailRoutes from './routes/emailRoutes.js';
 import rewardsRoutes from './routes/rewardsRoutes.js';
 import { sendWelcomeCredentialsEmail } from './public/service/sesEmail.service.js';
 import { sendPushToPerson } from './public/service/pushNotification.service.js';
+import whatsappRoutes from './routes/whatsappRoutes.js';
+import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
+import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
+import { notifyBookingCreated, notifyLessonReminder, runCampaign } from './public/service/whatsapp.service.js';
 
 dotenv.config();
 
@@ -140,7 +144,14 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(bodyParser.json({ limit: '2mb' }));
+app.use(bodyParser.json({
+  limit: '2mb',
+  // Meta signs the exact bytes it sent; keep them so the WhatsApp webhook can
+  // verify X-Hub-Signature-256.
+  verify: (req, res, buf) => {
+    if (req.originalUrl.startsWith('/api/whatsapp/webhook')) req.rawBody = buf;
+  },
+}));
 app.use(bodyParser.urlencoded({ extended: true, limit: '2mb' }));
 
 // Server-render CMS pages (privacy policy, terms, FAQs) instead of relying on
@@ -318,10 +329,10 @@ export async function recomputeAndStoreAttendanceStatus(bookingId) {
   // Clear any past expiry reason once a booking leaves the Expired state (e.g.
   // extended or resumed) — a fresh expiry later should prompt for a fresh reason.
   if (newStatus === 'Expired') {
-    await dbPool.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, bookingId]);
+    await dbPool.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, bookingId]);
   } else {
     await dbPool.query(
-      `UPDATE bookings SET attendance_status = ?, expiry_reason = NULL, expiry_reason_at = NULL WHERE id = ?`,
+      `UPDATE bookings SET attendance_status = ?, expiry_reason = NULL, expiry_reason_at = NULL WHERE id = ? AND attendance_status <> 'Unapproved'`,
       [newStatus, bookingId]
     );
   }
@@ -362,7 +373,7 @@ function normalizeSlots(selectedSlots = []) {
 }
 
 
-async function checkSlotConflicts(schoolId, branch, car, startingFrom, slots, excludeId = null) {
+export async function checkSlotConflicts(schoolId, branch, car, startingFrom, slots, excludeId = null) {
   if (!branch || !car || !startingFrom) return null;
   const newSlots = slots.filter(Boolean).map(t => t.substring(0, 5));
   if (newSlots.length === 0) return null;
@@ -758,7 +769,11 @@ app.get('/api/student/schedule-slots-today', requireExamUser, async (req, res, n
 
     const [rows] = await dbPool.query(
       `SELECT ss.id, ss.booking_id, ss.time, ss.car_name, ss.instructor_name, ss.present,
-              ss.source, ss.replaced_from_time
+              ss.source, ss.replaced_from_time,
+              -- the instructor actually taking THIS slot (may be a substitute)
+              (SELECT i.mobile_no FROM instructors i
+               WHERE i.school_id = b.school_id AND i.instructor_name = ss.instructor_name AND i.is_active = 1
+               ORDER BY i.id LIMIT 1) AS instructor_mobile
        FROM schedule_slots ss
        JOIN bookings b ON b.id = ss.booking_id
        WHERE b.customer_name = ? AND b.mobile_no = ? AND b.school_id = ? AND ss.date = CURDATE()
@@ -787,7 +802,11 @@ app.get('/api/student/schedule-slots-upcoming', requireExamUser, async (req, res
 
     const [rows] = await dbPool.query(
       `SELECT ss.id, ss.booking_id, DATE_FORMAT(ss.date, '%Y-%m-%d') AS date, ss.time,
-              ss.car_name, ss.instructor_name, ss.present, ss.source, ss.replaced_from_time
+              ss.car_name, ss.instructor_name, ss.present, ss.source, ss.replaced_from_time,
+              -- the instructor actually taking THIS slot (may be a substitute)
+              (SELECT i.mobile_no FROM instructors i
+               WHERE i.school_id = b.school_id AND i.instructor_name = ss.instructor_name AND i.is_active = 1
+               ORDER BY i.id LIMIT 1) AS instructor_mobile
        FROM schedule_slots ss
        JOIN bookings b ON b.id = ss.booking_id
        WHERE b.customer_name = ? AND b.mobile_no = ? AND b.school_id = ? AND ss.date >= CURDATE()
@@ -1006,12 +1025,17 @@ app.post('/api/device-token', async (req, res, next) => {
       personType = 'instructor';
       personId = req.session.adminId;
       schoolId = req.session.school_id || 1;
+    } else if (req.session?.adminLoggedIn && req.session.adminRole === 'admin') {
+      // Admins get staff-attendance alarms (missed clock-in / clock-out).
+      personType = 'admin';
+      personId = req.session.adminId;
+      schoolId = req.session.school_id || 1;
     } else if (req.session?.examUser?.login_booking_id) {
       personType = 'student';
       personId = req.session.examUser.login_booking_id;
       schoolId = req.session.examUser.school_id || 1;
     } else {
-      return res.json({ success: true }); // admin or no session — nothing to register
+      return res.json({ success: true }); // no session — nothing to register
     }
 
     await dbPool.query(
@@ -1121,17 +1145,11 @@ app.post('/api/bookings', async (req, res, next) => {
       return res.status(400).json({ success: false, error: conflictError });
     }
 
-    const initialPresentDays = 0;
-    const initialHoldStatus = data.hold_status ? 1 : 0;
-
-    const preliminaryBooking = {
-      starting_from: data.starting_from || null,
-      training_days: data.training_days,
-      present_days: initialPresentDays,
-      hold_status: initialHoldStatus
-    };
-
-    const attendanceStatus = computeAttendanceStatus(preliminaryBooking);
+    // Every new booking waits in All Bookings → "Waiting for approval" until
+    // an admin gives it a bill number (POST /api/bookings/:id/approve). Until
+    // then it holds no slot and stays out of the schedule, reminders and apps;
+    // approval computes its real status.
+    const attendanceStatus = 'Unapproved';
 
     // Correct column order matching DESCRIBE BOOKINGS
     const sql = `
@@ -1211,20 +1229,13 @@ INSERT INTO bookings (
       }).catch(err => console.error('WELCOME EMAIL ERROR:', err));
     }
 
-    if (data.instructor_name) {
-      (async () => {
-        const [[instructor]] = await dbPool.query(
-          `SELECT id FROM instructors WHERE instructor_name = ? AND school_id = ? LIMIT 1`,
-          [data.instructor_name, req.schoolId || 1]
-        );
-        if (!instructor) return;
-        await sendPushToPerson('instructor', instructor.id, {
-          title: 'New Student Assigned',
-          body: `${data.customer_name || 'A new student'} — ${data.branch || ''}, starting ${data.starting_from || 'soon'}.`,
-          data: { screen: 'Classes', bookingId: result.insertId },
-        });
-      })().catch(err => console.error('NEW BOOKING PUSH ERROR:', err));
-    }
+    // Same welcome + app login details on WhatsApp (if the admin has turned
+    // the booking_created automation on in WhatsApp > Automations).
+    notifyBookingCreated(req.schoolId || 1, result.insertId)
+      .catch(err => console.error('WELCOME WHATSAPP ERROR:', err));
+
+    // The instructor is told about the new student only once the booking is
+    // approved (it isn't on their schedule before that).
 
     res.json({ success: true, booking_id: result.insertId, attendance_status: attendanceStatus });
 
@@ -1283,6 +1294,10 @@ app.get('/api/bookings', requireAdmin, async (req, res, next) => {
     if (car) { conditions.push('TRIM(car_name) = ?'); params.push(car); }
     if (pending === 'pending') { conditions.push('(total_fees - COALESCE(advance, 0)) > 0'); }
     if (pending === 'paid') { conditions.push('(total_fees - COALESCE(advance, 0)) <= 0'); }
+    // Unapproved bookings are listed separately at the top of All Bookings
+    // (GET /api/bookings/approvals), so the main list skips them unless the
+    // status filter asks for them.
+    if (!status) { conditions.push("attendance_status <> 'Unapproved'"); }
 
     const where = 'WHERE ' + conditions.join(' AND ');
     const selectCols = `
@@ -1293,6 +1308,7 @@ app.get('/api/bookings', requireAdmin, async (req, res, next) => {
       b.ac_facility, b.pickup_drop, b.has_licence,
       b.present_days,
       b.hold_status, b.attendance_status, b.certificate_url,
+      b.bill_no, b.approved_at,
       b.created_at`;
 
     const fromClause = `FROM bookings b`;
@@ -1590,6 +1606,9 @@ app.post('/api/bookings/:id/manual-complete', requireAdmin, async (req, res, nex
     if (booking.attendance_status === 'Completed') {
       return res.json({ success: false, error: 'This course is already completed' });
     }
+    if (booking.attendance_status === 'Unapproved') {
+      return res.json({ success: false, error: 'Approve this booking with a bill number first' });
+    }
     await dbPool.query(
       `UPDATE bookings
        SET manually_completed_at = NOW(), manual_completion_reason = ?,
@@ -1852,7 +1871,7 @@ app.post('/api/attendance/:booking_id', requireAdmin, async (req, res, next) => 
             const newStatus = computeAttendanceStatus(bookingRows[0]);
 
             await conn.query(
-                `UPDATE bookings SET attendance_status = ? WHERE id = ?`,
+                `UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`,
                 [newStatus, booking_id]
             );
 
@@ -1933,7 +1952,7 @@ app.delete('/api/attendance/:booking_id/:attendance_id', requireAdmin, async (re
             [booking_id]
         );
         const newStatus = computeAttendanceStatus(bookingRows[0]);
-        await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, booking_id]);
+        await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, booking_id]);
 
         await conn.commit();
         res.json({ success: true, present_days: totalPresent, attendance_status: newStatus });
@@ -2058,7 +2077,7 @@ app.post('/api/schedule-slots', requireAdmin, async (req, res, next) => {
       [booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
-    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, booking_id]);
 
     await conn.commit();
     res.json({ success: true, slot_id: result.insertId, attendance_status: newStatus });
@@ -2121,7 +2140,7 @@ app.delete('/api/schedule-slots/:id', requireAdmin, async (req, res, next) => {
       [slot.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
-    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, slot.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, slot.booking_id]);
 
     await conn.commit();
     res.json({ success: true, attendance_status: newStatus });
@@ -2161,7 +2180,7 @@ app.patch('/api/schedule-slots/:id/present', requireAdmin, async (req, res, next
       [slot.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
-    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, slot.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, slot.booking_id]);
 
     await conn.commit();
     res.json({ success: true, present_days: totalPresent, attendance_status: newStatus });
@@ -2290,6 +2309,17 @@ cron.schedule('0 6 * * 1-6', async () => {
   }
 }, { timezone: "Asia/Kolkata" });
 
+// Staff attendance alarms — when someone's shift start (or end) passes by 10
+// minutes without a clock-in (or clock-out), admins and branch managers get a
+// push once. Instructors with no duty times set use a 07:15 clock-in deadline.
+cron.schedule('*/5 * * * *', async () => {
+  try {
+    await runStaffAttendanceAlarms();
+  } catch (err) {
+    console.error('[CRON] Staff attendance alarm job failed:', err.message);
+  }
+}, { timezone: "Asia/Kolkata" });
+
 // Instructor clock-out reminder — only those clocked in today but not yet out.
 cron.schedule('0 21 * * 1-6', async () => {
   try {
@@ -2366,10 +2396,31 @@ cron.schedule('*/10 * * * 1-6', async () => {
           body: `Your driving lesson is at ${occ.time} today. Still coming?`,
           data: { screen: 'ScheduleRequest', bookingId: occ.bookingId },
         }).catch(err => console.error('[CRON] Pre-lesson reminder failed for booking', occ.bookingId, err.message));
+        await notifyLessonReminder(schoolId, occ.bookingId, occ.time)
+          .catch(err => console.error('[CRON] WhatsApp lesson reminder failed for booking', occ.bookingId, err.message));
       }
     }
   } catch (err) {
     console.error('[CRON] Pre-lesson reminder job failed:', err.message);
+  }
+}, { timezone: "Asia/Kolkata" });
+
+// Scheduled WhatsApp campaigns — starts any whose time has come. Also resumes
+// one left 'sending' by a restart (runCampaign skips numbers already sent).
+let whatsappCampaignTickRunning = false;
+cron.schedule('* * * * *', async () => {
+  if (whatsappCampaignTickRunning) return;
+  whatsappCampaignTickRunning = true;
+  try {
+    const [due] = await dbPool.query(
+      `SELECT id FROM whatsapp_campaigns
+       WHERE (status = 'scheduled' AND scheduled_at <= NOW()) OR status = 'sending'`
+    );
+    for (const { id } of due) await runCampaign(id);
+  } catch (err) {
+    console.error('[CRON] WhatsApp campaign job failed:', err.message);
+  } finally {
+    whatsappCampaignTickRunning = false;
   }
 }, { timezone: "Asia/Kolkata" });
 
@@ -2477,6 +2528,9 @@ app.use('/api/expenses', expensesRoutes);
 app.use('/api/reviews', reviewsRoute);
 app.use('/api/email', emailRoutes);
 app.use('/api/rewards', rewardsRoutes);
+app.use('/api/whatsapp', whatsappRoutes);
+app.use('/api/booking-approvals', bookingApprovalRoutes);
+app.use('/api/staff-attendance', staffAttendanceRoutes);
 
 // ── Driver Trips ──────────────────────────────────────────────────────────────
 
@@ -3049,7 +3103,7 @@ const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')
 // True only the first time `refKey` is claimed — dedupes the per-slot cron
 // reminders (trip-start, pre-lesson) so overlapping cron ticks or a server
 // restart never send the same reminder twice.
-async function claimNotificationOnce(refKey) {
+export async function claimNotificationOnce(refKey) {
   try {
     await dbPool.query(`INSERT INTO notification_log (ref_key) VALUES (?)`, [refKey]);
     return true;
@@ -3080,7 +3134,7 @@ async function notifyBranchManagers(schoolId, branch, refKey, { title, body, dat
 // as computeMissingSlots below (starting_from/training_days/present_days),
 // but restricted to today and without the retrospective attendance/trip
 // matching, since callers here care about slots that haven't happened yet.
-async function getTodaysActiveSlotOccurrences(schoolId) {
+export async function getTodaysActiveSlotOccurrences(schoolId) {
   const [bookings] = await dbPool.query(
     `SELECT b.id, b.customer_name, b.instructor_name, TRIM(b.branch) AS branch, b.email,
             b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4,
@@ -3492,7 +3546,7 @@ app.patch('/api/admin/trip-logs/:id/approve', requireAdmin, async (req, res, nex
         [bookingId]
       );
       const newStatus = computeAttendanceStatus(bookingRows[0]);
-      await mConn.query(`UPDATE bookings SET attendance_status=? WHERE id=?`, [newStatus, bookingId]);
+      await mConn.query(`UPDATE bookings SET attendance_status=? WHERE id=? AND attendance_status <> 'Unapproved'`, [newStatus, bookingId]);
 
       await mConn.commit();
       return res.json({ success: true });
@@ -3584,7 +3638,7 @@ app.patch('/api/admin/trip-logs/:id/approve', requireAdmin, async (req, res, nex
       [trip.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRows[0]);
-    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, trip.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, trip.booking_id]);
 
     await conn.query(
       `UPDATE driver_trips SET approval_status='approved', approved_by_id=?, approved_by_type=?, approved_at=NOW() WHERE id=?`,
@@ -3720,7 +3774,7 @@ app.patch('/api/admin/trip-logs/:id/reject', requireAdmin, async (req, res, next
       [trip.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRows[0]);
-    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ?`, [newStatus, trip.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`, [newStatus, trip.booking_id]);
 
     await conn.query(
       `UPDATE driver_trips SET approval_status='rejected', approved_by_id=?, approved_by_type=?, approved_at=NOW() WHERE id=?`,
@@ -3983,7 +4037,7 @@ app.post('/api/driver/schedule-slots', requireAdmin, async (req, res, next) => {
       [booking_id]
     );
     await conn.query(
-      'UPDATE bookings SET attendance_status = ? WHERE id = ?',
+      `UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`,
       [computeAttendanceStatus(bookingRow), booking_id]
     );
 
@@ -4494,7 +4548,7 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
       [reqRow.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
-    await conn.query(`UPDATE bookings SET attendance_status=? WHERE id=?`, [newStatus, reqRow.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status=? WHERE id=? AND attendance_status <> 'Unapproved'`, [newStatus, reqRow.booking_id]);
 
     await conn.query(
       `UPDATE schedule_change_requests SET status='Approved', admin_note=?, updated_by_id=?, updated_by_type=?, resulting_attendance_id=?, resulting_schedule_slot_id=?
@@ -4552,7 +4606,7 @@ app.patch('/api/admin/schedule-requests/:id/revert', requireAdmin, async (req, r
       [reqRow.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
-    await conn.query(`UPDATE bookings SET attendance_status=? WHERE id=?`, [newStatus, reqRow.booking_id]);
+    await conn.query(`UPDATE bookings SET attendance_status=? WHERE id=? AND attendance_status <> 'Unapproved'`, [newStatus, reqRow.booking_id]);
 
     await conn.query(
       `UPDATE schedule_change_requests SET status='Reverted', reverted_by_id=?, reverted_by_type=?, reverted_at=NOW(),

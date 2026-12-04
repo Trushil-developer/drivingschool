@@ -43,7 +43,7 @@ router.get("/stats", requireAdmin, async (req, res) => {
       dbPool.query(`SELECT COUNT(*) AS count FROM bookings ${whereClause} AND attendance_status='Completed'`, params),
       dbPool.query(`SELECT COUNT(*) AS count FROM bookings ${whereClause} AND attendance_status='Hold'`, params),
       dbPool.query(`SELECT COUNT(*) AS count FROM bookings ${whereClause} AND attendance_status='Expired'`, params),
-      dbPool.query(`SELECT COALESCE(SUM(total_fees),0) AS training, COALESCE(SUM(COALESCE(advance,0)),0) AS collected, COALESCE(SUM(total_fees) - SUM(COALESCE(advance,0)),0) AS pending, COALESCE(SUM(COALESCE(licence_fee,0)),0) AS licence FROM bookings ${whereClause} AND attendance_status != 'Pending'`, params)
+      dbPool.query(`SELECT COALESCE(SUM(total_fees),0) AS training, COALESCE(SUM(COALESCE(advance,0)),0) AS collected, COALESCE(SUM(total_fees) - SUM(COALESCE(advance,0)),0) AS pending, COALESCE(SUM(COALESCE(licence_fee,0)),0) AS licence FROM bookings ${whereClause} AND attendance_status NOT IN ('Pending','Unapproved')`, params)
     ]);
 
     const _jn = new Date();
@@ -146,7 +146,7 @@ router.post("/unlock-revenue", requireAdmin, async (req, res) => {
     }
 
     const [[row]] = await dbPool.query(
-      `SELECT COALESCE(SUM(total_fees),0) AS training, COALESCE(SUM(COALESCE(advance,0)),0) AS collected, COALESCE(SUM(total_fees) - SUM(COALESCE(advance,0)),0) AS pending, COALESCE(SUM(COALESCE(licence_fee,0)),0) AS licence FROM bookings ${whereClause} AND attendance_status != 'Pending'`,
+      `SELECT COALESCE(SUM(total_fees),0) AS training, COALESCE(SUM(COALESCE(advance,0)),0) AS collected, COALESCE(SUM(total_fees) - SUM(COALESCE(advance,0)),0) AS pending, COALESCE(SUM(COALESCE(licence_fee,0)),0) AS licence FROM bookings ${whereClause} AND attendance_status NOT IN ('Pending','Unapproved')`,
       params
     );
 
@@ -333,7 +333,7 @@ router.get("/monthly-trends", requireAdmin, async (req, res) => {
   try {
     const { branch } = req.query;
 
-    let whereClause = "WHERE school_id = ? AND attendance_status != 'Pending'";
+    let whereClause = "WHERE school_id = ? AND attendance_status NOT IN ('Pending','Unapproved')";
     let params = [req.schoolId];
 
     if (branch) {
@@ -575,7 +575,7 @@ router.get("/enrollment-trends", requireAdmin, async (req, res) => {
 
     const [rows] = await dbPool.query(`
       SELECT ${periodExpr} AS period, COUNT(*) AS count,
-             COALESCE(SUM(CASE WHEN attendance_status != 'Pending'
+             COALESCE(SUM(CASE WHEN attendance_status NOT IN ('Pending','Unapproved')
                                THEN total_fees + COALESCE(licence_fee,0) END), 0) AS revenue
       FROM bookings
       ${whereClause}

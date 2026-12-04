@@ -5,9 +5,13 @@ window.renderInstructorsModule = function(tableWrap, tabRenderers, currentTab) {
         const subTabBar = document.createElement('div');
         subTabBar.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px;border-bottom:2px solid #e5e7eb;padding-bottom:0;';
         subTabBar.innerHTML = `
-            <button class="ins-sub-tab ins-sub-active" data-subtab="attendance"
+            <button class="ins-sub-tab ins-sub-active" data-subtab="register"
                 style="padding:8px 18px;border:none;background:none;cursor:pointer;font-weight:600;font-size:14px;border-bottom:2px solid #185fa5;margin-bottom:-2px;color:#185fa5">
                 Attendance
+            </button>
+            <button class="ins-sub-tab" data-subtab="attendance"
+                style="padding:8px 18px;border:none;background:none;cursor:pointer;font-size:14px;color:#5a6478;margin-bottom:-2px;border-bottom:2px solid transparent">
+                Clock In/Out
             </button>
             <button class="ins-sub-tab" data-subtab="employees"
                 style="padding:8px 18px;border:none;background:none;cursor:pointer;font-size:14px;color:#5a6478;margin-bottom:-2px;border-bottom:2px solid transparent">
@@ -49,14 +53,17 @@ window.renderInstructorsModule = function(tableWrap, tabRenderers, currentTab) {
         const leavesContainer     = document.createElement('div');
         const attendanceContainer = document.createElement('div');
         const rewardsContainer    = document.createElement('div');
+        const registerContainer   = document.createElement('div');
         tableWrap.innerHTML = '';
+        tableWrap.appendChild(registerContainer);
         tableWrap.appendChild(attendanceContainer);
         tableWrap.appendChild(employeesContainer);
         tableWrap.appendChild(leavesContainer);
         tableWrap.appendChild(rewardsContainer);
-        employeesContainer.style.display = 'none';
-        leavesContainer.style.display    = 'none';
-        rewardsContainer.style.display   = 'none';
+        employeesContainer.style.display  = 'none';
+        leavesContainer.style.display     = 'none';
+        rewardsContainer.style.display    = 'none';
+        attendanceContainer.style.display = 'none';
 
         // Load leave pending count badge
         window.api('/api/admin/leave-requests?status=Pending').then(r => {
@@ -77,39 +84,24 @@ window.renderInstructorsModule = function(tableWrap, tabRenderers, currentTab) {
                     b.style.color = '#5a6478'; b.style.borderBottom = '2px solid transparent'; b.style.fontWeight = '400';
                 });
                 btn.style.color = '#185fa5'; btn.style.borderBottom = '2px solid #185fa5'; btn.style.fontWeight = '600';
-                if (btn.dataset.subtab === 'employees') {
-                    attendanceContainer.style.display = 'none';
-                    leavesContainer.style.display     = 'none';
-                    rewardsContainer.style.display    = 'none';
-                    employeesContainer.style.display  = '';
-                    actionsBar.style.display          = '';
-                } else if (btn.dataset.subtab === 'leaves') {
-                    attendanceContainer.style.display = 'none';
-                    employeesContainer.style.display  = 'none';
-                    rewardsContainer.style.display    = 'none';
-                    actionsBar.style.display          = 'none';
-                    leavesContainer.style.display     = '';
-                    if (window.renderLeaveRequestsTab) window.renderLeaveRequestsTab(leavesContainer)();
-                } else if (btn.dataset.subtab === 'rewards') {
-                    attendanceContainer.style.display = 'none';
-                    employeesContainer.style.display  = 'none';
-                    leavesContainer.style.display     = 'none';
-                    actionsBar.style.display          = 'none';
-                    rewardsContainer.style.display    = '';
-                    if (window.renderRewardsTab) window.renderRewardsTab(rewardsContainer)();
-                } else {
-                    employeesContainer.style.display  = 'none';
-                    leavesContainer.style.display     = 'none';
-                    rewardsContainer.style.display    = 'none';
-                    actionsBar.style.display          = 'none';
-                    attendanceContainer.style.display = '';
-                    if (window.renderAttendanceTab) window.renderAttendanceTab(attendanceContainer)();
-                }
+                const containers = {
+                    register: registerContainer, attendance: attendanceContainer,
+                    employees: employeesContainer, leaves: leavesContainer, rewards: rewardsContainer,
+                };
+                const tab = btn.dataset.subtab;
+                Object.entries(containers).forEach(([k, el]) => { el.style.display = k === tab ? '' : 'none'; });
+                actionsBar.style.display = tab === 'employees' ? '' : 'none';
+                if (tab === 'leaves' && window.renderLeaveRequestsTab) window.renderLeaveRequestsTab(leavesContainer)();
+                if (tab === 'rewards' && window.renderRewardsTab) window.renderRewardsTab(rewardsContainer)();
+                if (tab === 'attendance' && window.renderAttendanceTab) window.renderAttendanceTab(attendanceContainer)();
+                if (tab === 'register' && window.renderStaffRegisterTab) window.renderStaffRegisterTab(registerContainer);
             });
         });
 
-        // Load attendance immediately (it's the default active sub-tab)
-        if (window.renderAttendanceTab) window.renderAttendanceTab(attendanceContainer)();
+        // The daily present/absent register is the default sub-tab. A push
+        // alarm or the alarm banner can ask for a specific date.
+        if (window.renderStaffRegisterTab) window.renderStaffRegisterTab(registerContainer, { date: window.__staffRegisterDate });
+        window.__staffRegisterDate = null;
 
         // ---- Employees sub-tab (loaded lazily when clicked) ----
         try {
@@ -175,6 +167,7 @@ window.renderInstructorsModule = function(tableWrap, tabRenderers, currentTab) {
                                         data-address="${i.address}">
                                         Edit
                                     </button>
+                                    <button class="btn duty-instructor" data-id="${i.id}" data-name="${i.instructor_name}">Duty &amp; Salary</button>
                                     <button class="btn delete" data-id="${i.id}">Delete</button>
                                 </td>
                             </tr>
@@ -203,6 +196,13 @@ window.renderInstructorsModule = function(tableWrap, tabRenderers, currentTab) {
                 });
             });
 
+
+            // -------------------- Duty & Salary --------------------
+            employeesContainer.querySelectorAll('.duty-instructor').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    window.openStaffDutyModal?.('instructor', btn.dataset.id, btn.dataset.name);
+                });
+            });
 
             // -------------------- Active Toggle --------------------
             employeesContainer.querySelectorAll('.instructor-active-switch').forEach(switchEl => {

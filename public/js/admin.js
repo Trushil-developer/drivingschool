@@ -130,6 +130,13 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
     refreshComplaintsBadge();
     setInterval(refreshComplaintsBadge, 60000);
 
+    // Bookings waiting for a bill number (All Bookings sidebar badge).
+    window.refreshBookingApprovalsBadge?.();
+    setInterval(() => window.refreshBookingApprovalsBadge?.(), 60000);
+
+    // Staff attendance alarm banner (missed clock-in / clock-out).
+    window.startStaffAlarmBanner?.();
+
     let lastSearch = '';
 
     const MS_PER_DAY = 1000 * 60 * 60 * 24;
@@ -203,8 +210,17 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                 const limit = res.limit || 50;
                 const totalPages = Math.ceil(total / limit);
 
+                // Bookings waiting for a bill number sit above the main table.
+                const loadApprovals = () => {
+                    const wrap = document.getElementById('bookingApprovalsWrap');
+                    if (wrap && window.renderBookingApprovals) {
+                        window.renderBookingApprovals(wrap, () => tabRenderers.bookings(page));
+                    }
+                };
+
                 if (!rows.length) {
-                    tableWrap.innerHTML = '<div class="empty">No bookings found</div>';
+                    tableWrap.innerHTML = '<div id="bookingApprovalsWrap"></div><div class="empty">No bookings found</div>';
+                    loadApprovals();
                     return;
                 }
 
@@ -215,6 +231,7 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                         <thead>
                             <tr>
                                 <th>ID</th>
+                                <th>Bill No.</th>
                                 <th>Name</th>
                                 <th>Car</th>
                                 <th>Instructor</th>
@@ -231,6 +248,7 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                             ${rows.map(b => `
                                 <tr id="booking-${b.id}">
                                     <td>${b.id}</td>
+                                    <td>${b.bill_no ?? '-'}</td>
                                     <td>
                                         <a href="details.html?id=${b.id}" class="customer-link">
                                             ${b.customer_name || '-'}
@@ -274,7 +292,8 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                        </div>`
                     : `<div class="pg-info-only">Showing ${rows.length} of ${total} booking${total !== 1 ? 's' : ''}</div>`;
 
-                tableWrap.innerHTML = tableHtml + paginationHtml;
+                tableWrap.innerHTML = '<div id="bookingApprovalsWrap"></div>' + tableHtml + paginationHtml;
+                loadApprovals();
                 window.scrollTo(0, scrollTop);
 
                 tableWrap.querySelectorAll('.pg-btn').forEach(btn => {
@@ -526,6 +545,18 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                 hideLoading();
             }
         },
+        whatsapp: async () => {
+            showLoading();
+            try {
+                if (typeof window.renderWhatsAppModule !== "function") {
+                    tableWrap.innerHTML = '<div class="error">WhatsApp module not loaded</div>';
+                    return;
+                }
+                await window.renderWhatsAppModule(tableWrap);
+            } finally {
+                hideLoading();
+            }
+        },
     };
 
     attachFilterListeners(tabRenderers, () => currentTab);
@@ -544,7 +575,7 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
             }
         }
 
-        if (tab === 'schedule' || tab === 'enquiries' || tab === 'dashboard' || tab == 'cms' || tab === 'exams' || tab === 'expenses' || tab === 'tripLogs' || tab === 'appSettings' || tab === 'complaints' || tab === 'ratings' || tab === 'inbox' || tab === 'scheduleRequests' || tab === 'driverHire') {
+        if (tab === 'schedule' || tab === 'enquiries' || tab === 'dashboard' || tab == 'cms' || tab === 'exams' || tab === 'expenses' || tab === 'tripLogs' || tab === 'appSettings' || tab === 'complaints' || tab === 'ratings' || tab === 'inbox' || tab === 'scheduleRequests' || tab === 'driverHire' || tab === 'whatsapp') {
             searchInput?.classList.add('hidden');
             addBtn?.classList.add('hidden');
         } else if (tab === 'trainingDays' || tab === 'courses' || tab === 'packages') {
