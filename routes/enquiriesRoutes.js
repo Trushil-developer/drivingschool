@@ -1,5 +1,6 @@
 import express from "express";
 import { dbPool, requireAdmin } from "../server.js";
+import { notifyEnquiryCreated } from "../public/service/whatsapp.service.js";
 
 const router = express.Router();
 
@@ -108,6 +109,8 @@ router.post("/", async (req, res, next) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [full_name.trim().slice(0, 100), email.toLowerCase().trim(), phone.trim().slice(0, 20), branch_id, course_id, has_licence || "No", hear_about, message?.trim().slice(0, 1000) || null]
     );
+
+    notifyEnquiryCreated(1, result.insertId).catch(err => console.error("ENQUIRY WHATSAPP ERROR:", err));
 
     res.json({ success: true, message: "Enquiry submitted successfully", id: result.insertId });
   } catch (err) {

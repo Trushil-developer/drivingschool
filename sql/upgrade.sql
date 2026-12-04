@@ -2784,3 +2784,16 @@ END$$
 DELIMITER ;
 CALL convert_table_collations();
 DROP PROCEDURE IF EXISTS convert_table_collations;
+
+
+-- =====================================
+-- bookings.attendance_status: add 'Unapproved' (booking waiting for a bill
+-- number). schema.sql only adds missing columns, so the ENUM change lives here.
+-- =====================================
+SET @needs := (SELECT COUNT(*) FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'bookings'
+                 AND column_name = 'attendance_status' AND column_type NOT LIKE '%Unapproved%');
+SET @sql := IF(@needs > 0,
+  'ALTER TABLE bookings MODIFY COLUMN attendance_status ENUM(''Pending'',''Active'',''Completed'',''Expired'',''Hold'',''Unapproved'') DEFAULT ''Pending''',
+  'SELECT "exists"');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;

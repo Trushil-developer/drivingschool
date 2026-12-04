@@ -329,6 +329,45 @@ CALL ensure_column('instructor_attendance', 'clock_in',        "TIMESTAMP NOT NU
 CALL ensure_column('instructor_attendance', 'clock_out',       "TIMESTAMP NULL DEFAULT NULL");
 CALL ensure_index('instructor_attendance', 'idx_inst_date', "KEY idx_inst_date (instructor_id, date)");
 
+-- Duty times and salary, used by the staff attendance register and its
+-- missed clock-in / clock-out alarms. shift_count 1 = one full-day shift
+-- (shift1 only); 2 = split shifts (shift1 morning + shift2 evening).
+-- Kept on both instructors and admins because both clock in.
+CALL ensure_column('instructors', 'shift_count',  "TINYINT NOT NULL DEFAULT 1");
+CALL ensure_column('instructors', 'shift1_start', "TIME NULL");
+CALL ensure_column('instructors', 'shift1_end',   "TIME NULL");
+CALL ensure_column('instructors', 'shift2_start', "TIME NULL");
+CALL ensure_column('instructors', 'shift2_end',   "TIME NULL");
+CALL ensure_column('instructors', 'salary',       "DECIMAL(10,2) NULL");
+CALL ensure_column('admins', 'shift_count',  "TINYINT NOT NULL DEFAULT 1");
+CALL ensure_column('admins', 'shift1_start', "TIME NULL");
+CALL ensure_column('admins', 'shift1_end',   "TIME NULL");
+CALL ensure_column('admins', 'shift2_start', "TIME NULL");
+CALL ensure_column('admins', 'shift2_end',   "TIME NULL");
+CALL ensure_column('admins', 'salary',       "DECIMAL(10,2) NULL");
+
+-- Daily present/absent register, decided by a person (clock-in data is only
+-- a hint). One row per person per day; person_type as in
+-- instructor_attendance ('instructor' → instructors, 'admin' → admins).
+CREATE TABLE IF NOT EXISTS staff_daily_status (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('staff_daily_status', 'school_id',            "INT NOT NULL DEFAULT 1");
+CALL ensure_column('staff_daily_status', 'person_type',          "VARCHAR(20) NOT NULL DEFAULT 'instructor'");
+CALL ensure_column('staff_daily_status', 'person_id',            "INT NOT NULL");
+CALL ensure_column('staff_daily_status', 'person_name',          "VARCHAR(150) NOT NULL DEFAULT ''");
+CALL ensure_column('staff_daily_status', 'date',                 "DATE NOT NULL");
+CALL ensure_column('staff_daily_status', 'status',               "ENUM('present','absent') NOT NULL");
+CALL ensure_column('staff_daily_status', 'note',                 "VARCHAR(255) NULL");
+CALL ensure_column('staff_daily_status', 'marked_by_id',         "INT NULL");
+CALL ensure_column('staff_daily_status', 'marked_by_type',       "VARCHAR(20) NULL");
+CALL ensure_column('staff_daily_status', 'marked_at',            "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('staff_daily_status', 'customers_notified_at', "DATETIME NULL");
+CALL ensure_column('staff_daily_status', 'customers_notified',   "INT NOT NULL DEFAULT 0");
+CALL ensure_index('staff_daily_status', 'uniq_staff_day', "UNIQUE KEY uniq_staff_day (school_id, person_type, person_id, date)");
+CALL ensure_index('staff_daily_status', 'idx_staff_day_date', "KEY idx_staff_day_date (school_id, date)");
+
 CREATE TABLE IF NOT EXISTS leave_requests (
     id INT NOT NULL AUTO_INCREMENT,
     PRIMARY KEY (id)
@@ -457,7 +496,10 @@ CALL ensure_column('bookings', 'total_fees',        "DECIMAL(10,2) NULL");
 CALL ensure_column('bookings', 'advance',           "DECIMAL(10,2) NULL");
 
 -- progress
-CALL ensure_column('bookings', 'attendance_status', "ENUM('Pending','Active','Completed','Expired','Hold') DEFAULT 'Pending'");
+-- 'Unapproved' = booking submitted (usually from the website) but not yet
+-- given a bill number. It holds no slot and stays out of the schedule,
+-- reminders and the apps until an admin approves it (see bill_no below).
+CALL ensure_column('bookings', 'attendance_status', "ENUM('Pending','Active','Completed','Expired','Hold','Unapproved') DEFAULT 'Pending'");
 CALL ensure_column('bookings', 'present_days',      "INT DEFAULT 0");
 CALL ensure_column('bookings', 'extended_days',     "INT DEFAULT 0");
 CALL ensure_column('bookings', 'hold_status',       "TINYINT DEFAULT 0");
@@ -474,6 +516,14 @@ CALL ensure_column('bookings', 'manually_completed_at',      "DATETIME NULL");
 CALL ensure_column('bookings', 'manual_completion_reason',   "TEXT NULL");
 CALL ensure_column('bookings', 'manually_completed_by_id',   "INT NULL");
 CALL ensure_column('bookings', 'manually_completed_by_type', "VARCHAR(20) NULL");
+
+-- approval: a booking is approved by giving it a bill number. Bill numbers
+-- are unique per school and must stay within 5 of the highest one issued.
+CALL ensure_column('bookings', 'bill_no',           "INT NULL");
+CALL ensure_column('bookings', 'approved_at',       "DATETIME NULL");
+CALL ensure_column('bookings', 'approved_by_id',    "INT NULL");
+CALL ensure_column('bookings', 'approved_by_type',  "VARCHAR(20) NULL");
+CALL ensure_index('bookings', 'uniq_bookings_bill_no', "UNIQUE KEY uniq_bookings_bill_no (school_id, bill_no)");
 
 CALL ensure_column('bookings', 'created_at',        "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
 CALL ensure_column('bookings', 'created_by_id',     "INT NULL");
@@ -862,6 +912,87 @@ CREATE TABLE IF NOT EXISTS notification_log (
 CALL ensure_column('notification_log', 'ref_key', "VARCHAR(150) NOT NULL");
 CALL ensure_column('notification_log', 'sent_at', "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
 CALL ensure_index('notification_log', 'uniq_ref', "UNIQUE KEY uniq_ref (ref_key)");
+
+-- WhatsApp Cloud API (Meta). Every message we send or receive, one row each.
+--   direction    'out' (we sent) / 'in' (customer replied)
+--   wa_message_id Meta's id — webhook status updates (sent/delivered/read/
+--                failed) are matched on it.
+--   event_key    automation that sent it (booking_created, ...); NULL for
+--                campaigns and manual replies.
+CREATE TABLE IF NOT EXISTS whatsapp_messages (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('whatsapp_messages', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('whatsapp_messages', 'direction',     "ENUM('out','in') NOT NULL DEFAULT 'out'");
+CALL ensure_column('whatsapp_messages', 'phone',         "VARCHAR(20) NOT NULL");
+CALL ensure_column('whatsapp_messages', 'contact_name',  "VARCHAR(150) NULL");
+CALL ensure_column('whatsapp_messages', 'template_name', "VARCHAR(100) NULL");
+CALL ensure_column('whatsapp_messages', 'body',          "TEXT NULL");
+CALL ensure_column('whatsapp_messages', 'wa_message_id', "VARCHAR(128) NULL");
+CALL ensure_column('whatsapp_messages', 'status',        "VARCHAR(20) NOT NULL DEFAULT 'queued'");
+CALL ensure_column('whatsapp_messages', 'error',         "TEXT NULL");
+CALL ensure_column('whatsapp_messages', 'event_key',     "VARCHAR(50) NULL");
+CALL ensure_column('whatsapp_messages', 'campaign_id',   "INT NULL");
+CALL ensure_column('whatsapp_messages', 'ref_id',        "INT NULL");
+CALL ensure_column('whatsapp_messages', 'created_at',    "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('whatsapp_messages', 'updated_at',    "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+CALL ensure_index('whatsapp_messages', 'uniq_wa_message_id', "UNIQUE KEY uniq_wa_message_id (wa_message_id)");
+CALL ensure_index('whatsapp_messages', 'idx_wa_school_created', "KEY idx_wa_school_created (school_id, created_at)");
+CALL ensure_index('whatsapp_messages', 'idx_wa_campaign', "KEY idx_wa_campaign (campaign_id, phone)");
+CALL ensure_index('whatsapp_messages', 'idx_wa_phone', "KEY idx_wa_phone (school_id, phone)");
+
+-- Automatic messages: which approved template goes out on which event.
+--   param_map  JSON array, one field key per {{n}} body variable, in order —
+--              e.g. ["customer_name","starting_from"].
+CREATE TABLE IF NOT EXISTS whatsapp_automations (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('whatsapp_automations', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('whatsapp_automations', 'event_key',     "VARCHAR(50) NOT NULL");
+CALL ensure_column('whatsapp_automations', 'enabled',       "TINYINT(1) NOT NULL DEFAULT 0");
+CALL ensure_column('whatsapp_automations', 'template_name', "VARCHAR(100) NULL");
+CALL ensure_column('whatsapp_automations', 'language',      "VARCHAR(10) NOT NULL DEFAULT 'en'");
+CALL ensure_column('whatsapp_automations', 'param_map',     "TEXT NULL");
+CALL ensure_column('whatsapp_automations', 'updated_at',    "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+CALL ensure_index('whatsapp_automations', 'uniq_wa_auto_event', "UNIQUE KEY uniq_wa_auto_event (school_id, event_key)");
+
+-- Marketing broadcasts. A cron picks up 'scheduled' rows once scheduled_at
+-- passes and sends to every phone in the audience that hasn't opted out.
+--   audience   JSON: { source: 'students'|'enquiries'|'both', statuses: [...],
+--              branch, created_within_days }
+CREATE TABLE IF NOT EXISTS whatsapp_campaigns (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('whatsapp_campaigns', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('whatsapp_campaigns', 'name',          "VARCHAR(150) NOT NULL");
+CALL ensure_column('whatsapp_campaigns', 'template_name', "VARCHAR(100) NOT NULL");
+CALL ensure_column('whatsapp_campaigns', 'language',      "VARCHAR(10) NOT NULL DEFAULT 'en'");
+CALL ensure_column('whatsapp_campaigns', 'param_map',     "TEXT NULL");
+CALL ensure_column('whatsapp_campaigns', 'audience',      "TEXT NOT NULL");
+CALL ensure_column('whatsapp_campaigns', 'status',        "ENUM('scheduled','sending','done','cancelled','failed') NOT NULL DEFAULT 'scheduled'");
+CALL ensure_column('whatsapp_campaigns', 'scheduled_at',  "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('whatsapp_campaigns', 'total',         "INT NOT NULL DEFAULT 0");
+CALL ensure_column('whatsapp_campaigns', 'sent',          "INT NOT NULL DEFAULT 0");
+CALL ensure_column('whatsapp_campaigns', 'failed',        "INT NOT NULL DEFAULT 0");
+CALL ensure_column('whatsapp_campaigns', 'error',         "TEXT NULL");
+CALL ensure_column('whatsapp_campaigns', 'created_by_id', "INT NULL");
+CALL ensure_column('whatsapp_campaigns', 'created_at',    "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('whatsapp_campaigns', 'finished_at',   "DATETIME NULL");
+CALL ensure_index('whatsapp_campaigns', 'idx_wa_campaign_due', "KEY idx_wa_campaign_due (status, scheduled_at)");
+
+-- Numbers that replied STOP (or were opted out by an admin). Never messaged
+-- by campaigns or automations until they reply START.
+CREATE TABLE IF NOT EXISTS whatsapp_opt_outs (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('whatsapp_opt_outs', 'school_id',  "INT NOT NULL DEFAULT 1");
+CALL ensure_column('whatsapp_opt_outs', 'phone',      "VARCHAR(20) NOT NULL");
+CALL ensure_column('whatsapp_opt_outs', 'created_at', "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_index('whatsapp_opt_outs', 'uniq_wa_opt_out', "UNIQUE KEY uniq_wa_opt_out (school_id, phone)");
 
 -- express-mysql-session store (its own definition; it also creates this itself).
 CREATE TABLE IF NOT EXISTS sessions (

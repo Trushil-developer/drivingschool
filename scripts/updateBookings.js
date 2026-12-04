@@ -17,14 +17,14 @@ export default async function updateBookingsStatus() {
       try {
         if (newStatus === 'Expired') {
           await dbPool.query(
-            `UPDATE bookings SET attendance_status = ? WHERE id = ?`,
+            `UPDATE bookings SET attendance_status = ? WHERE id = ? AND attendance_status <> 'Unapproved'`,
             [newStatus, booking.id]
           );
         } else {
           // Clear any past expiry reason once a booking leaves the Expired
           // state — a fresh expiry later should prompt for a fresh reason.
           await dbPool.query(
-            `UPDATE bookings SET attendance_status = ?, expiry_reason = NULL, expiry_reason_at = NULL WHERE id = ?`,
+            `UPDATE bookings SET attendance_status = ?, expiry_reason = NULL, expiry_reason_at = NULL WHERE id = ? AND attendance_status <> 'Unapproved'`,
             [newStatus, booking.id]
           );
         }
