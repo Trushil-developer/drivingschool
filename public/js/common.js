@@ -26,11 +26,12 @@ window.CommonReady = (async () => {
     /* =====================================
        DATA-INCLUDE SUPPORT
     ===================================== */
-    const includeElements = document.querySelectorAll('[data-include]');
-    for (const el of includeElements) {
+    // Fetched in parallel (they don't depend on each other) — one at a time
+    // cost a full round trip each before the page could start.
+    const includeElements = [...document.querySelectorAll('[data-include]')];
+    await Promise.all(includeElements.map(async el => {
         const file = el.getAttribute('data-include');
-        if (!file) continue;
-
+        if (!file) return;
         try {
             const res = await fetch(file);
             const html = await res.text();
@@ -38,7 +39,7 @@ window.CommonReady = (async () => {
         } catch (err) {
             console.error(err);
         }
-    }
+    }));
 
     /* =====================================
        HAMBURGER MENU

@@ -237,6 +237,7 @@ app.use('/images', express.static(path.join(__dirname, 'public/images'), { maxAg
 // for a year and still pick up every deploy (see routes/assetVersioning.js).
 const assetVersioning = createAssetVersioning(path.join(__dirname, 'public'), { skip: ['/cms.html'] });
 app.use(assetVersioning.htmlMiddleware);
+app.use(assetVersioning.moduleMiddleware);
 app.use(express.static(path.join(__dirname, 'public'), { setHeaders: assetVersioning.setStaticHeaders }));
 
 // Mobile auth bridge: iOS strips Cookie headers, so mobile sends token via X-Session-Token.
