@@ -1324,6 +1324,11 @@ body {
 
 .tl-badge--approved { background: #dbeafe; color: #1d4ed8; }
 .tl-badge--rejected { background: #fee2e2; color: #b91c1c; }
+.tl-badge--sched { background: #f3f4f6; color: #374151; }
+.tl-badge--sched-absent { background: #fff1f2; color: #9f1239; }
+.tl-tag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 100px; font-size: 0.7rem; font-weight: 600; background: #ede9fe; color: #6d28d9; white-space: nowrap; }
+.tl-tag--extra { background: #e0f2fe; color: #075985; }
+.tl-sched-by { font-size: 0.75rem; color: var(--text-secondary, #6b7280); }
 .tl-approve-na { color: var(--text-secondary, #9ca3af); }
 .tl-approve-btn {
     padding: 4px 12px; border: none; border-radius: 6px; font-size: 0.78rem; font-weight: 600;

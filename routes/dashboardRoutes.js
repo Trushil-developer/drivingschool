@@ -279,8 +279,19 @@ router.get("/today-slots", requireAdmin, async (req, res) => {
       GROUP BY TRIM(b.branch)
     `, attParams);
 
+    // Ad-hoc / extra lessons (schedule_slots) marked present are real lessons
+    // too — present_days counts them — so they belong in P alongside the
+    // regular attendance rows (a student with an extra lesson counts twice).
+    const [adhocRows] = await dbPool.query(`
+      SELECT TRIM(b.branch) AS branch, COUNT(ss.id) AS cnt
+      FROM schedule_slots ss JOIN bookings b ON ss.booking_id = b.id
+      WHERE b.school_id = ? AND ss.date = ? AND ss.present = 1 ${branchFilter}
+      GROUP BY TRIM(b.branch)
+    `, attParams);
+
     const presentByBranch = {};
     presentRows.forEach(r => { presentByBranch[r.branch] = Number(r.cnt); });
+    adhocRows.forEach(r => { presentByBranch[r.branch] = (presentByBranch[r.branch] || 0) + Number(r.cnt); });
     const absentByBranch = {};
     absentRows.forEach(r => { absentByBranch[r.branch] = Number(r.cnt); });
 
