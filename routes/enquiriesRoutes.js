@@ -4,6 +4,23 @@ import { notifyEnquiryCreated } from "../public/service/whatsapp.service.js";
 
 const router = express.Router();
 
+// The enquiries.status ENUM values. The driver app's admin screen uses its own
+// names ('contacted', 'rejected') — sending those straight to MySQL failed
+// with "Data truncated for column 'status'" — so map them here, and match the
+// real values case-insensitively. Returns null for anything unknown.
+const ENQUIRY_STATUSES = ['New', 'Called', 'Interested', 'Not Interested', 'Converted', 'Follow Up'];
+const ENQUIRY_STATUS_ALIASES = { contacted: 'Called', rejected: 'Not Interested', followup: 'Follow Up', notinterested: 'Not Interested' };
+function normalizeEnquiryStatus(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const exact = ENQUIRY_STATUSES.find(s => s.toLowerCase() === raw.toLowerCase());
+  if (exact) return exact;
+  return ENQUIRY_STATUS_ALIASES[raw.toLowerCase().replace(/[\s_-]+/g, '')] || null;
+}
+const badStatus = (res, value) => res.status(400).json({
+  success: false, message: `Unknown status "${value}". Use one of: ${ENQUIRY_STATUSES.join(', ')}`,
+});
+
 /* =============================
    GET ALL ENQUIRIES (Admin)
 ============================= */
@@ -13,7 +30,9 @@ router.get("/", requireAdmin, async (req, res, next) => {
     const limit = Math.min(parseInt(req.query.limit) || 50, 200);
     const search = (req.query.search || '').trim();
     const branch = (req.query.branch || '').trim();
-    const status = (req.query.status || '').trim();
+    const statusRaw = (req.query.status || '').trim();
+    const status = statusRaw ? normalizeEnquiryStatus(statusRaw) : '';
+    if (statusRaw && !status) return badStatus(res, statusRaw);
 
     const conditions = ['e.school_id = ?'];
     const params = [req.schoolId];
@@ -148,8 +167,9 @@ router.put("/:id", requireAdmin, async (req, res, next) => {
 ============================= */
 router.patch("/:id/status", requireAdmin, async (req, res, next) => {
   try {
-    const { status } = req.body;
-    if (!status) return res.json({ success: false, message: "Status is required" });
+    if (!req.body.status) return res.json({ success: false, message: "Status is required" });
+    const status = normalizeEnquiryStatus(req.body.status);
+    if (!status) return badStatus(res, req.body.status);
 
     const [result] = await dbPool.query(
       `UPDATE enquiries SET status = ? WHERE id = ? AND school_id = ?`,
@@ -222,14 +242,19 @@ router.post("/:id/actions", requireAdmin, async (req, res, next) => {
     const [[enq]] = await dbPool.query(`SELECT id FROM enquiries WHERE id = ? AND school_id = ?`, [req.params.id, req.schoolId]);
     if (!enq) return res.status(404).json({ success: false, message: "Enquiry not found" });
 
+    // Validate before saving the note, so a bad status can't leave a note
+    // saved with the request reported as failed.
+    const newStatus = req.body.status ? normalizeEnquiryStatus(req.body.status) : null;
+    if (req.body.status && !newStatus) return badStatus(res, req.body.status);
+
     const [result] = await dbPool.query(
       `INSERT INTO enquiry_actions (enquiry_id, action_type, note, action_by, action_date, school_id, actor_id, actor_type)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [req.params.id, action_type || "Call", note.trim(), action_by.trim(), action_date || new Date(), req.schoolId, req.session.adminId, req.session.adminRole || 'instructor']
     );
 
-    if (req.body.status) {
-      await dbPool.query(`UPDATE enquiries SET status = ? WHERE id = ? AND school_id = ?`, [req.body.status, req.params.id, req.schoolId]);
+    if (newStatus) {
+      await dbPool.query(`UPDATE enquiries SET status = ? WHERE id = ? AND school_id = ?`, [newStatus, req.params.id, req.schoolId]);
     }
 
     res.json({ success: true, message: "Action added", id: result.insertId });
