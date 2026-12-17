@@ -16,6 +16,7 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import updateBookingsStatus from './scripts/updateBookings.js';
 import { reconcileSessions } from './routes/sessionReconcile.js';
+import { createAssetVersioning } from './routes/assetVersioning.js';
 import trainingDaysRoute from './routes/trainingDays.js';
 import instructorsRoute from './routes/instructorsRoutes.js';
 import preferredCoursesRoutes from "./routes/preferredCoursesRoutes.js";
@@ -232,7 +233,11 @@ app.get('/cms.html', async (req, res, next) => {
 // lifetime. A long cache on CSS/JS/HTML would silently serve stale code
 // after a deploy, exactly the bug already hit once this session.
 app.use('/images', express.static(path.join(__dirname, 'public/images'), { maxAge: '7d' }));
-app.use(express.static(path.join(__dirname, 'public')));
+// HTML pages get ?v=<commit> on their .js/.css so browsers can cache those
+// for a year and still pick up every deploy (see routes/assetVersioning.js).
+const assetVersioning = createAssetVersioning(path.join(__dirname, 'public'), { skip: ['/cms.html'] });
+app.use(assetVersioning.htmlMiddleware);
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: assetVersioning.setStaticHeaders }));
 
 // Mobile auth bridge: iOS strips Cookie headers, so mobile sends token via X-Session-Token.
 // Inject it into req.headers.cookie so express-session can read it normally.
