@@ -15,6 +15,7 @@ import { sign as cookieSign } from 'cookie-signature';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import updateBookingsStatus from './scripts/updateBookings.js';
+import { reconcileSessions } from './routes/sessionReconcile.js';
 import trainingDaysRoute from './routes/trainingDays.js';
 import instructorsRoute from './routes/instructorsRoutes.js';
 import preferredCoursesRoutes from "./routes/preferredCoursesRoutes.js";
@@ -3394,6 +3395,95 @@ async function computeInstructorMarkedAbsences(schoolId, dateFrom, dateTo, instr
   });
 }
 
+// Lessons recorded without a driver-app trip behind them — marked from the
+// Schedule grid / booking attendance page, or ad-hoc slots marked present —
+// plus how many recorded lessons each real trip accounts for. Lets Trip Logs
+// list every lesson the Dashboard attendance card counts (see
+// routes/sessionReconcile.js for the matching rules).
+async function computeScheduleSessions(schoolId, dateFrom, dateTo) {
+  // One instructor row per name, so a duplicated name can't multiply rows.
+  const instJoin = (nameExpr) => `
+    LEFT JOIN (SELECT instructor_name, MIN(id) AS id, MIN(TRIM(branch)) AS branch
+               FROM instructors WHERE school_id = ? GROUP BY instructor_name) i
+      ON i.instructor_name = ${nameExpr}`;
+
+  const [attendance] = await dbPool.query(
+    `SELECT a.id, a.booking_id, DATE_FORMAT(a.date, '%Y-%m-%d') AS date, a.time, a.present, a.marked_by_type,
+            b.customer_name AS student_name, b.instructor_name, b.car_name,
+            i.id AS instructor_id, COALESCE(i.branch, TRIM(b.branch)) AS branch
+     FROM attendance a
+     JOIN bookings b ON b.id = a.booking_id
+     ${instJoin('b.instructor_name')}
+     WHERE b.school_id = ? AND a.date BETWEEN ? AND ?`,
+    [schoolId, schoolId, dateFrom, dateTo]
+  );
+
+  const [adhocPresent] = await dbPool.query(
+    `SELECT ss.id, ss.booking_id, DATE_FORMAT(ss.date, '%Y-%m-%d') AS date, ss.time, ss.created_by_role AS marked_by_type,
+            b.customer_name AS student_name,
+            COALESCE(NULLIF(ss.instructor_name, ''), b.instructor_name) AS instructor_name,
+            COALESCE(NULLIF(ss.car_name, ''), b.car_name) AS car_name,
+            i.id AS instructor_id, COALESCE(i.branch, TRIM(b.branch)) AS branch
+     FROM schedule_slots ss
+     JOIN bookings b ON b.id = ss.booking_id
+     ${instJoin("COALESCE(NULLIF(ss.instructor_name, ''), b.instructor_name)")}
+     WHERE b.school_id = ? AND ss.present = 1 AND ss.date BETWEEN ? AND ?`,
+    [schoolId, schoolId, dateFrom, dateTo]
+  );
+
+  const [tripRows] = await dbPool.query(
+    `SELECT dt.id, dt.booking_id, dt.started_at, dt.ended_at, dt.schedule_slot_id
+     FROM driver_trips dt
+     JOIN instructors i ON i.id = dt.instructor_id
+     WHERE i.school_id = ? AND dt.booking_id IS NOT NULL
+       AND dt.started_at >= ? AND dt.started_at < DATE(?) + INTERVAL 1 DAY`,
+    [schoolId, dateFrom, dateTo]
+  );
+  const minsOf = d => d.getHours() * 60 + d.getMinutes();
+  const trips = tripRows.map(t => {
+    const s = new Date(t.started_at);
+    const e = t.ended_at ? new Date(t.ended_at) : null;
+    return {
+      id: t.id, booking_id: t.booking_id, date: ymd(s), start_mins: minsOf(s),
+      // A trip that ran past midnight is treated as ending at 23:59.
+      end_mins: e ? (ymd(e) === ymd(s) ? minsOf(e) : 24 * 60 - 1) : null,
+      schedule_slot_id: t.schedule_slot_id,
+    };
+  });
+
+  const { lessonsByTrip, unmatchedAttendance, unmatchedAdhoc } =
+    reconcileSessions({ attendance, trips, adhocPresent, graceMin: TRIP_START_LATE_GRACE_MIN });
+
+  const toRow = (r, idPrefix, present, lessonType) => {
+    const hhmm = (r.time || '00:00').slice(0, 5);
+    return {
+      id: `${idPrefix}${r.id}`,
+      instructor_id: r.instructor_id,
+      instructor_name: r.instructor_name,
+      booking_id: r.booking_id,
+      student_name: r.student_name,
+      branch: r.branch,
+      car_name: r.car_name,
+      started_at: `${r.date}T${hhmm}:00+05:30`,
+      ended_at: null,
+      duration_mins: null,
+      status: present ? 'present' : 'absent',
+      source: 'schedule',
+      lesson_type: lessonType,
+      marked_by_type: r.marked_by_type || null,
+      start_odometer: null,
+      approval_status: 'approved',
+      lessons: 1,
+    };
+  };
+
+  const scheduleRows = [
+    ...unmatchedAttendance.map(r => toRow(r, 'sched-att-', Number(r.present) >= 1, 'regular')),
+    ...unmatchedAdhoc.map(r => toRow(r, 'sched-ss-', true, 'extra')),
+  ];
+  return { lessonsByTrip, scheduleRows };
+}
+
 // Admin: trip logs history
 app.get('/api/admin/trip-logs', requireAdmin, async (req, res, next) => {
   const schoolId = req.schoolId || req.session?.schoolId || 1;
@@ -3422,11 +3512,11 @@ app.get('/api/admin/trip-logs', requireAdmin, async (req, res, next) => {
     if (car_name) { conditions.push("COALESCE(NULLIF(dt.car_name,''), bk.car_name) COLLATE utf8mb4_unicode_ci = ?"); params.push(car_name); }
 
     const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
-    const skipRealTrips = status === 'missing' || status === 'absent';
+    const skipRealTrips = status === 'missing' || status === 'absent' || status === 'schedule';
     const rows = skipRealTrips ? [] : (await dbPool.query(`
       SELECT dt.id, dt.instructor_id, dt.instructor_name, dt.booking_id, dt.student_name,
              dt.started_at, dt.ended_at, dt.duration_mins, dt.status, dt.start_odometer, dt.end_odometer,
-             dt.approval_status, dt.approved_by_id, dt.approved_at,
+             dt.approval_status, dt.approved_by_id, dt.approved_at, dt.schedule_slot_id,
              i.branch, COALESCE(NULLIF(dt.car_name,''), bk.car_name) AS car_name
       FROM driver_trips dt
       JOIN instructors i ON i.id = dt.instructor_id
@@ -3450,9 +3540,27 @@ app.get('/api/admin/trip-logs', requireAdmin, async (req, res, next) => {
       absentRows = await computeInstructorMarkedAbsences(schoolId, rangeFrom, rangeTo, instructor_id, branch, car_name);
     }
 
-    const trips = [...rows, ...missingRows, ...absentRows]
+    // Every lesson the Dashboard counts gets a row here: real trips carry how
+    // many recorded lessons they account for (0 while awaiting approval, 2 for
+    // one long trip over two back-to-back slots), and lessons marked straight
+    // from the Schedule with no trip behind them are listed as their own rows.
+    const { lessonsByTrip, scheduleRows } = await computeScheduleSessions(schoolId, rangeFrom, rangeTo);
+    rows.forEach(r => { r.lessons = lessonsByTrip.get(r.id) ?? 0; });
+
+    let schedRows = [];
+    if (!status || status === 'schedule' || status === 'absent') {
+      schedRows = scheduleRows.filter(r =>
+        (status !== 'absent' || r.status === 'absent') &&
+        (!instructor_id || String(r.instructor_id) === String(instructor_id)) &&
+        (!branch || r.branch === branch) &&
+        (!car_name || r.car_name === car_name)
+      );
+    }
+
+    const oneLesson = r => ({ ...r, lessons: 1 });
+    const trips = [...rows, ...missingRows.map(oneLesson), ...absentRows.map(oneLesson), ...schedRows]
       .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))
-      .slice(0, 500);
+      .slice(0, 1000);
 
     // "Total Trips" is meant to answer "how many students actually showed up",
     // not "how many sessions the driver app logged" — some lessons get marked
@@ -3464,13 +3572,22 @@ app.get('/api/admin/trip-logs', requireAdmin, async (req, res, next) => {
     if (instructor_id) { presentConditions.push('i.id = ?'); presentParams.push(instructor_id); }
     if (branch)   { presentConditions.push('TRIM(i.branch) = ?'); presentParams.push(branch); }
     if (car_name) { presentConditions.push('b.car_name COLLATE utf8mb4_unicode_ci = ?'); presentParams.push(car_name); }
+    // Ad-hoc/extra lessons marked present count too — present_days does.
+    // Instructors are de-duplicated by name so a shared name can't double-count.
+    const presentInst = `LEFT JOIN (SELECT instructor_name, MIN(id) AS id, MIN(TRIM(branch)) AS branch
+                                     FROM instructors WHERE school_id = ? GROUP BY instructor_name) i`;
+    const presentWhere = presentConditions.join(' AND ').replace('TRIM(i.branch) = ?', 'i.branch = ?');
     const [[{ presentTotal }]] = await dbPool.query(
-      `SELECT COUNT(*) AS presentTotal
-       FROM attendance a
-       JOIN bookings b ON a.booking_id = b.id
-       LEFT JOIN instructors i ON i.instructor_name = b.instructor_name AND i.school_id = b.school_id
-       WHERE ${presentConditions.join(' AND ')}`,
-      presentParams
+      `SELECT
+         (SELECT COUNT(*) FROM attendance a
+          JOIN bookings b ON a.booking_id = b.id
+          ${presentInst} ON i.instructor_name = b.instructor_name
+          WHERE ${presentWhere})
+       + (SELECT COUNT(*) FROM schedule_slots a
+          JOIN bookings b ON a.booking_id = b.id
+          ${presentInst} ON i.instructor_name = COALESCE(NULLIF(a.instructor_name, ''), b.instructor_name)
+          WHERE ${presentWhere}) AS presentTotal`,
+      [schoolId, ...presentParams, schoolId, ...presentParams]
     );
 
     res.json({ success: true, trips, presentTotal: Number(presentTotal) });

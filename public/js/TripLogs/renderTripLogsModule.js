@@ -18,7 +18,7 @@ window.renderTripLogsModule = async function (tableWrap) {
     }
 
     function actualDur(trip) {
-        if (trip.status === 'missing' || trip.status === 'absent') return '—';
+        if (trip.status === 'missing' || trip.status === 'absent' || trip.source === 'schedule') return '—';
         const MAX_MINS = 120;
         const start = trip.started_at ? new Date(trip.started_at) : null;
         if (!start) return '—';
@@ -134,6 +134,7 @@ window.renderTripLogsModule = async function (tableWrap) {
                         <option value="completed">Completed</option>
                         <option value="missing">Missing</option>
                         <option value="absent">Absent</option>
+                        <option value="schedule">Marked from schedule</option>
                     </select>
                 </div>
                 <button class="tl-apply-btn" id="tlApply">Apply</button>
@@ -180,6 +181,11 @@ window.renderTripLogsModule = async function (tableWrap) {
         const trips = res.trips;
 
         // ── Summary cards ─────────────────────────────────────────────────
+        // Lessons = what the Dashboard attendance card counts (P + A + M): each
+        // row says how many recorded lessons it stands for (a long trip over two
+        // slots = 2; a trip still awaiting approval = 0).
+        const totalLessons = trips.reduce((s, t) => s + (Number(t.lessons) || 0), 0);
+        const awaitingApproval = trips.filter(t => t.status === 'completed' && !t.lessons && !t.approval_status?.match(/approved|rejected/)).length;
         const completed = trips.filter(t => t.status === 'completed');
         const active    = trips.filter(t => t.status === 'active');
         const missing   = trips.filter(t => t.status === 'missing');
@@ -201,6 +207,10 @@ window.renderTripLogsModule = async function (tableWrap) {
 
         summary.innerHTML = `
             <div class="tl-stat-cards">
+                <div class="tl-stat" title="Every recorded lesson in this range: app trips, lessons marked from the Schedule, absences and missing slots. Matches the Dashboard attendance total (T).">
+                    <span class="tl-stat-val">${totalLessons}</span>
+                    <span class="tl-stat-label">Lessons${awaitingApproval ? ` <small>(+${awaitingApproval} awaiting approval)</small>` : ''}</span>
+                </div>
                 <div class="tl-stat">
                     <span class="tl-stat-val">${res.presentTotal ?? 0}</span>
                     <span class="tl-stat-label">Students Present</span>
@@ -283,14 +293,18 @@ window.renderTripLogsModule = async function (tableWrap) {
                                 <td class="tl-name">${t.instructor_name || '—'}</td>
                                 <td class="tl-branch">${t.branch || '—'}</td>
                                 <td class="tl-car">${t.car_name || '—'}</td>
-                                <td class="tl-student">${t.student_name || '—'}</td>
+                                <td class="tl-student">${t.student_name || '—'}${t.schedule_slot_id || t.lesson_type === 'extra' ? '<span class="tl-tag tl-tag--extra">Extra lesson</span>' : ''}${t.lessons > 1 ? `<span class="tl-tag" title="One trip covered ${t.lessons} back-to-back slots">${t.lessons} slots</span>` : ''}</td>
                                 <td class="tl-odometer">${(t.start_odometer ?? '—')}</td>
                                 <td class="tl-odometer">${(t.end_odometer ?? '—')}</td>
                                 <td class="tl-time">${fmtDT(t.started_at)}</td>
                                 <td class="tl-time">${t.ended_at ? fmtDT(t.ended_at) : '—'}</td>
                                 <td class="tl-dur">${actualDur(t)}</td>
                                 <td>
-                                    ${t.status === 'active'
+                                    ${t.source === 'schedule'
+                                        ? (t.status === 'present'
+                                            ? '<span class="tl-badge tl-badge--sched">Present · no trip</span>'
+                                            : '<span class="tl-badge tl-badge--sched-absent">Absent</span>')
+                                    : t.status === 'active'
                                         ? '<span class="tl-badge tl-badge--active"><span class="tl-pulse"></span>Active</span>'
                                         : t.status === 'missing'
                                             ? '<span class="tl-badge tl-badge--missing">Missing</span>'
@@ -300,7 +314,9 @@ window.renderTripLogsModule = async function (tableWrap) {
                                     }
                                 </td>
                                 <td>
-                                    ${t.status === 'active'
+                                    ${t.source === 'schedule'
+                                        ? `<span class="tl-sched-by">Marked from schedule${t.marked_by_type ? ` by ${t.marked_by_type}` : ''}</span>`
+                                    : t.status === 'active'
                                         ? '<span class="tl-approve-na">—</span>'
                                         : t.status === 'missing'
                                             ? `<button class="tl-approve-btn tl-action-present" data-id="${t.id}" data-status="missing" data-value="1">Present</button>
