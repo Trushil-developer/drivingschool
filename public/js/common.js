@@ -34,6 +34,8 @@ window.CommonReady = (async () => {
         if (!file) return;
         try {
             const res = await fetch(file);
+            // Never inject an error page (e.g. a 404) into the layout.
+            if (!res.ok) throw new Error(`Failed to load ${file} (${res.status})`);
             const html = await res.text();
             el.innerHTML = html;
         } catch (err) {
