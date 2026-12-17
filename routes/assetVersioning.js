@@ -32,6 +32,14 @@ export function stampAssetUrls(html, version) {
     });
 }
 
+// Relative ES-module specifiers: `from './x.js'`, `import './x.js'`, `import('./x.js')`.
+const MODULE_REF = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"?#]+?\.js)(\?[^'"]*)?\2/g;
+
+/** Stamp relative module imports in a JS source with ?v=version. */
+export function stampModuleImports(js, version) {
+    return js.replace(MODULE_REF, (m, pre, quote, url) => `${pre}${quote}${url}?v=${version}${quote}`);
+}
+
 /**
  * @param {string} publicDir  absolute path of the static root
  * @param {object} [opts]
@@ -62,6 +70,30 @@ export function createAssetVersioning(publicDir, { skip = [], version } = {}) {
         res.type('html').send(entry.html); // Express adds an ETag and answers 304s
     }
 
+    // A stamped module's own imports would otherwise load unstamped (and be
+    // re-checked on every page load), so stamp them too. Only files that
+    // actually import something are rewritten; the rest go to express.static.
+    const jsCache = new Map(); // file -> { mtimeMs, js } (js null = no imports)
+    function moduleMiddleware(req, res, next) {
+        if ((req.method !== 'GET' && req.method !== 'HEAD') || !req.path.endsWith('.js') || req.query.v !== assetVersion) return next();
+        const file = path.join(publicDir, req.path);
+        if (!file.startsWith(publicDir + path.sep)) return next();
+        let stat;
+        try { stat = fs.statSync(file); } catch (_) { return next(); }
+        if (!stat.isFile()) return next();
+
+        let entry = jsCache.get(file);
+        if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+            const src = fs.readFileSync(file, 'utf8');
+            const out = stampModuleImports(src, assetVersion);
+            entry = { mtimeMs: stat.mtimeMs, js: out === src ? null : out };
+            jsCache.set(file, entry);
+        }
+        if (entry.js === null) return next();
+        res.set('Cache-Control', 'public, max-age=31536000, immutable');
+        res.type('application/javascript').send(entry.js);
+    }
+
     // For express.static's setHeaders: cache stamped assets for a year.
     function setStaticHeaders(res, filePath) {
         if (/\.(?:js|css)$/i.test(filePath) && res.req?.query?.v === assetVersion) {
@@ -69,5 +101,5 @@ export function createAssetVersioning(publicDir, { skip = [], version } = {}) {
         }
     }
 
-    return { assetVersion, htmlMiddleware, setStaticHeaders };
+    return { assetVersion, htmlMiddleware, moduleMiddleware, setStaticHeaders };
 }
