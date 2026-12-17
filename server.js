@@ -227,18 +227,21 @@ app.get('/cms.html', async (req, res, next) => {
   }
 });
 
+// public/service, public/middleware and public/utils hold server-side code
+// (imported by server.js / routes) that only lives under public/ for
+// historical reasons — never serve it to browsers.
+app.use(['/service', '/middleware', '/utils'], (req, res) => res.status(404).end());
+
 // Images are rarely edited in place (replacements typically get a new
-// filename, as with grand-vitara.webp), unlike CSS/JS here which get edited
-// in place often with no fingerprinting — so only images get a real cache
-// lifetime. A long cache on CSS/JS/HTML would silently serve stale code
-// after a deploy, exactly the bug already hit once this session.
+// filename, as with grand-vitara.webp), so they get a plain 7-day cache.
 app.use('/images', express.static(path.join(__dirname, 'public/images'), { maxAge: '7d' }));
-// HTML pages get ?v=<commit> on their .js/.css so browsers can cache those
-// for a year and still pick up every deploy (see routes/assetVersioning.js).
+// HTML pages get ?v=<content hash> on their .js/.css (and modules on their
+// imports) so browsers can cache those for a year and still pick up every
+// change immediately (see routes/assetVersioning.js).
 const assetVersioning = createAssetVersioning(path.join(__dirname, 'public'), { skip: ['/cms.html'] });
 app.use(assetVersioning.htmlMiddleware);
-app.use(assetVersioning.moduleMiddleware);
-app.use(express.static(path.join(__dirname, 'public'), { setHeaders: assetVersioning.setStaticHeaders }));
+app.use(assetVersioning.assetMiddleware);
+app.use(express.static(path.join(__dirname, 'public')));
 
 // Mobile auth bridge: iOS strips Cookie headers, so mobile sends token via X-Session-Token.
 // Inject it into req.headers.cookie so express-session can read it normally.
