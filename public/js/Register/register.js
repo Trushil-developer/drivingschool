@@ -219,27 +219,40 @@ async function loadCars() {
         carsGrid.innerHTML = cars.map(car => {
             const price = getPriceByDays(car, SELECTED_TRAINING_DAYS);
             const tagText = (car.tag || "").trim();
+            const name = displayCarName(car.car_name);
+            const photo = carPhoto(car.car_name);
+            const gear = /\bauto/i.test(car.car_name) ? "Automatic" : "Manual";
 
             return `
-                <div class="car-card"
-                    data-car="${car.car_name}"
+                <article class="car-card" tabindex="0" role="button"
+                    data-car="${escAttr(car.car_name)}"
                     data-price="${price}">
-
-                    ${tagText ? `<span class="car-ribbon">${tagText}</span>` : ""}
-
+                    <div class="car-photo" style="background:${photo ? photo.bg : "#e8f0fb"}">
+                        ${tagText ? `<span class="car-tag ${tagColor(tagText)}">${escHtml(tagText)}</span>` : ""}
+                        <span class="car-tick" aria-hidden="true">${ICON_TICK}</span>
+                        ${photo ? `<img src="${photo.src}" alt="${escAttr(name)} driving school car" loading="lazy" decoding="async">` : ""}
+                        <div class="car-ph" aria-hidden="true">${ICON_CAR}</div>
+                    </div>
                     <div class="car-card-body">
-                        <div class="car-name">${car.car_name}</div>
-                        <div class="car-price">₹${price}</div>
-                        <div class="car-price-note">
-                            ${SELECTED_TRAINING_DAYS} Practical Sessions
+                        <h3 class="car-name">${escHtml(name)}</h3>
+                        <p class="car-meta">${gear}</p>
+                        <div class="car-row">
+                            <span class="car-price">${formatRupees(price)}</span>
+                            <span class="car-price-note">${SELECTED_TRAINING_DAYS} sessions</span>
                         </div>
                     </div>
-                </div>
+                </article>
             `;
         }).join("");
 
+        // Photos fade in once loaded; the car icon shows until then (or if one fails).
+        carsGrid.querySelectorAll(".car-photo img").forEach(img => {
+            const show = () => img.classList.add("ready");
+            if (img.complete && img.naturalWidth) show(); else img.addEventListener("load", show);
+        });
 
         document.querySelectorAll(".car-card").forEach(card => {
+            card.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); card.click(); } };
             card.onclick = () => {
                 resetDateAndSlots();
 
@@ -264,6 +277,48 @@ async function loadCars() {
         carsGrid.innerHTML = "<p>Unable to load cars. Please try again later.</p>";
     }
 }
+
+/* =====================================================
+   CAR CARD HELPERS
+===================================================== */
+// Photos per model (public/images/cars). Matched on the car name, so every
+// branch's "Wagon R …" etc. shares one photo; unknown models show an icon.
+const CAR_PHOTOS = [
+    { match: /vitara/i,        src: "images/cars/grand-vitara-2.webp", bg: "#c8c8c8" },
+    { match: /aura/i,          src: "images/cars/aura.webp",           bg: "#ffffff" },
+    { match: /nios|\bi10\b/i,  src: "images/cars/i10-nios.webp",       bg: "#ffffff" },
+    { match: /wagon\s*-?r/i,   src: "images/cars/wagon-r.webp",        bg: "#e0e0e2" },
+];
+function carPhoto(carName) {
+    return CAR_PHOTOS.find(p => p.match.test(carName || "")) || null;
+}
+
+// "Wagon R AUTO (Vandematram)" → "Wagon R AUTO" (the branch is already chosen).
+function displayCarName(carName) {
+    return String(carName || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+}
+
+function tagColor(tag) {
+    const t = tag.toLowerCase();
+    if (t.includes("auto")) return "blue";
+    if (t.includes("new")) return "red";
+    if (t.includes("afford")) return "green";
+    if (t.includes("premium")) return "purple";
+    return "";
+}
+
+function formatRupees(n) {
+    const v = Number(n) || 0;
+    return "₹" + v.toLocaleString("en-IN", { maximumFractionDigits: 0 });
+}
+
+function escHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+const escAttr = escHtml;
+
+const ICON_CAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17H3v-5l2-5h14l2 5v5h-2M5 17a2 2 0 1 0 4 0m6 0a2 2 0 1 0 4 0M9 17h6M3 12h18"/></svg>';
+const ICON_TICK = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>';
 
 /* =====================================================
    NAVIGATION EVENTS
