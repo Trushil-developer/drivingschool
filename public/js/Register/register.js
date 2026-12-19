@@ -286,7 +286,7 @@ async function loadCars() {
 const CAR_PHOTOS = [
     { match: /vitara/i,        src: "images/cars/grand-vitara-2.webp", bg: "#c8c8c8" },
     { match: /aura/i,          src: "images/cars/aura.webp",           bg: "#ffffff" },
-    { match: /nios|\bi10\b/i,  src: "images/cars/i10-nios.webp",       bg: "#ffffff" },
+    { match: /nios|\bi10\b|santro|sentro/i, src: "images/cars/i10-nios.webp", bg: "#ffffff" }, // Santro shares the i10 photo
     { match: /wagon\s*-?r/i,   src: "images/cars/wagon-r.webp",        bg: "#e0e0e2" },
 ];
 function carPhoto(carName) {
