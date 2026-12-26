@@ -1317,8 +1317,8 @@ app.get('/api/bookings', requireAdmin, async (req, res, next) => {
       b.car_name, b.instructor_name,
       b.ac_facility, b.pickup_drop, b.has_licence,
       b.present_days,
-      b.hold_status, b.attendance_status, b.certificate_url,
-      b.bill_no, b.approved_at,
+      b.hold_status, DATE_FORMAT(b.resume_from, '%Y-%m-%d') AS resume_from, b.attendance_status, b.certificate_url,
+      b.bill_no, b.bill_branch, b.approved_at,
       b.created_at`;
 
     const fromClause = `FROM bookings b`;

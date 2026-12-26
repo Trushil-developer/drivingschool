@@ -2797,3 +2797,14 @@ SET @sql := IF(@needs > 0,
   'ALTER TABLE bookings MODIFY COLUMN attendance_status ENUM(''Pending'',''Active'',''Completed'',''Expired'',''Hold'',''Unapproved'') DEFAULT ''Pending''',
   'SELECT "exists"');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+
+-- =====================================
+-- Bill numbers per branch bill book: the old school-wide unique key on
+-- bookings.bill_no is replaced by (school_id, bill_branch, bill_no), which
+-- schema.sql adds. Drop the old key so two branches can use the same number.
+-- =====================================
+SET @idx_exists := (SELECT COUNT(*) FROM information_schema.statistics
+                    WHERE table_schema = DATABASE() AND table_name = 'bookings' AND index_name = 'uniq_bookings_bill_no');
+SET @sql := IF(@idx_exists > 0, 'ALTER TABLE bookings DROP INDEX uniq_bookings_bill_no', 'SELECT "index not present"');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;

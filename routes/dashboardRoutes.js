@@ -2,8 +2,35 @@ import express from "express";
 import { dbPool } from "../server.js";
 import { requireAdmin } from "../server.js";
 import { computeMissingSlots } from "../server.js";
+import { checkLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
+
+/**
+ * DASHBOARD LOCK (web panel)
+ * The dashboard opens behind the owner's lock password. An unlock lasts
+ * DASHBOARD_UNLOCK_MS within the login session, or until "Lock" is pressed.
+ */
+const DASHBOARD_UNLOCK_MS = 30 * 60 * 1000;
+const dashboardUnlocked = req =>
+  !!req.session?.dashboardUnlockedAt && Date.now() - req.session.dashboardUnlockedAt < DASHBOARD_UNLOCK_MS;
+
+router.get("/lock-status", requireAdmin, (req, res) => {
+  res.json({ success: true, unlocked: dashboardUnlocked(req) });
+});
+
+router.post("/unlock", requireAdmin, (req, res) => {
+  if (!checkLockPassword(req.body?.password)) {
+    return res.json({ success: false, error: "Incorrect password" });
+  }
+  req.session.dashboardUnlockedAt = Date.now();
+  req.session.save(() => res.json({ success: true }));
+});
+
+router.post("/lock", requireAdmin, (req, res) => {
+  delete req.session.dashboardUnlockedAt;
+  req.session.save(() => res.json({ success: true }));
+});
 
 /**
  * DASHBOARD OVERVIEW STATS
@@ -123,7 +150,7 @@ router.post("/unlock-revenue", requireAdmin, async (req, res) => {
   try {
     const { password, from, to, month, branch } = req.body;
 
-    if (password !== process.env.REVENUE_PASSWORD && password !== "admin@123") {
+    if (!checkLockPassword(password)) {
       return res.status(403).json({ success: false });
     }
 

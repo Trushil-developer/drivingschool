@@ -517,13 +517,17 @@ CALL ensure_column('bookings', 'manual_completion_reason',   "TEXT NULL");
 CALL ensure_column('bookings', 'manually_completed_by_id',   "INT NULL");
 CALL ensure_column('bookings', 'manually_completed_by_type', "VARCHAR(20) NULL");
 
--- approval: a booking is approved by giving it a bill number. Bill numbers
--- are unique per school and must stay within 5 of the highest one issued.
+-- approval: a booking is approved by giving it a bill number from a branch's
+-- paper bill book. Each branch has its own book, so bill numbers are unique
+-- per (school, bill_branch) and must stay within 5 of the highest one issued
+-- in that branch. bill_branch is NULL for bills approved before per-branch
+-- books (2026-12) — those don't count toward any branch's sequence.
 CALL ensure_column('bookings', 'bill_no',           "INT NULL");
+CALL ensure_column('bookings', 'bill_branch',       "VARCHAR(100) NULL");
 CALL ensure_column('bookings', 'approved_at',       "DATETIME NULL");
 CALL ensure_column('bookings', 'approved_by_id',    "INT NULL");
 CALL ensure_column('bookings', 'approved_by_type',  "VARCHAR(20) NULL");
-CALL ensure_index('bookings', 'uniq_bookings_bill_no', "UNIQUE KEY uniq_bookings_bill_no (school_id, bill_no)");
+CALL ensure_index('bookings', 'uniq_bookings_branch_bill_no', "UNIQUE KEY uniq_bookings_branch_bill_no (school_id, bill_branch, bill_no)");
 
 CALL ensure_column('bookings', 'created_at',        "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
 CALL ensure_column('bookings', 'created_by_id',     "INT NULL");

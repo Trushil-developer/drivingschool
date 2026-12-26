@@ -1,6 +1,8 @@
 // "Waiting for approval" block at the top of All Bookings.
 // New bookings (mostly from the website form) wait here until an admin or
-// manager gives them a bill number; only then do they go on the schedule.
+// manager picks the branch whose bill book was used and gives them a bill
+// number from it; only then do they go on the schedule. Each branch has its
+// own bill book, so numbers are checked within the chosen branch.
 // Reuses the Upcoming Bookings banner styles from css/schedule.css.
 (function () {
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -51,10 +53,14 @@
         const rows = res?.success ? res.bookings : [];
         if (!rows.length) { container.innerHTML = ''; return; }
 
-        const next = res.next_bill_no;
-        const lastInfo = res.last_bill_no == null
-            ? 'No bills issued yet — enter the first bill number from the bill book.'
-            : `Last bill no. <strong>${res.last_bill_no}</strong> · next must be ${res.last_bill_no + 1}–${res.last_bill_no + res.max_gap}`;
+        const books = res.bill_books || [];
+        const lastByBranch = new Map(books.map(b => [b.branch, b.last_bill_no]));
+        const lastInfo = books.length
+            ? 'Select the bill book branch, then enter the bill number. ' + books.map(b => b.last_bill_no == null
+                ? `<span class="approval-book"><strong>${esc(b.branch)}</strong>: no bills yet</span>`
+                : `<span class="approval-book"><strong>${esc(b.branch)}</strong>: last ${b.last_bill_no} · next ${b.last_bill_no + 1}–${b.last_bill_no + res.max_gap}</span>`).join(' · ')
+            : 'Select the bill book branch, then enter the bill number.';
+        const branchOptions = books.map(b => `<option value="${esc(b.branch)}">${esc(b.branch)}</option>`).join('');
 
         container.innerHTML = `
             <div class="upcoming-bookings-wrap approval-wrap">
@@ -66,7 +72,7 @@
                     <thead><tr>
                         <th>ID</th><th>Name</th><th>Mobile</th><th>Branch</th><th>Car</th><th>Instructor</th>
                         <th>Start</th><th>Time</th><th>Fees</th><th>Submitted</th>
-                        ${res.can_approve ? '<th>Bill No.</th><th></th>' : ''}
+                        ${res.can_approve ? '<th>Bill Book</th><th>Bill No.</th><th></th>' : ''}
                     </tr></thead>
                     <tbody>
                         ${rows.map(b => `
@@ -82,7 +88,9 @@
                                 <td>₹${Number(b.total_fees || 0)}</td>
                                 <td>${fmtCreated(b.created_at)}${b.created_by_type ? '' : ' <span class="approval-src">website</span>'}</td>
                                 ${res.can_approve ? `
-                                <td><input type="number" min="1" step="1" class="approval-bill-input" placeholder="${next ?? 'Bill no.'}" aria-label="Bill number for booking ${b.id}"></td>
+                                <td><select class="approval-branch-select" aria-label="Bill book branch for booking ${b.id}">
+                                    <option value="">Select branch</option>${branchOptions}</select></td>
+                                <td><input type="number" min="1" step="1" class="approval-bill-input" placeholder="Select branch first" disabled aria-label="Bill number for booking ${b.id}"></td>
                                 <td><button class="btn approval-approve-btn" data-id="${b.id}">Approve</button></td>` : ''}
                             </tr>`).join('')}
                     </tbody>
@@ -93,17 +101,20 @@
         container.querySelectorAll('.approval-approve-btn').forEach(btn => {
             btn.addEventListener('click', async () => {
                 const tr = btn.closest('tr');
+                const select = tr.querySelector('.approval-branch-select');
                 const input = tr.querySelector('.approval-bill-input');
+                const billBranch = select.value;
+                if (!billBranch) { select.focus(); return alert('Select the branch whose bill book this bill is from.'); }
                 const billNo = (input.value || '').trim();
                 if (!billNo) { input.focus(); return alert('Enter the bill number first.'); }
                 const name = tr.children[1].textContent.trim();
-                if (!confirm(`Approve booking #${btn.dataset.id} (${name}) with bill no. ${billNo}?\nIt will be added to the schedule.`)) return;
+                if (!confirm(`Approve booking #${btn.dataset.id} (${name}) with ${billBranch} bill no. ${billNo}?\nIt will be added to the schedule.`)) return;
                 btn.disabled = true;
                 try {
                     const r = await window.api(`/api/booking-approvals/${btn.dataset.id}/approve`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ bill_no: billNo }),
+                        body: JSON.stringify({ bill_no: billNo, bill_branch: billBranch }),
                     });
                     if (!r?.success) throw new Error(r?.error || 'Could not approve');
                     await window.renderBookingApprovals(container, onApproved);
@@ -112,6 +123,15 @@
                     alert(err.message);
                     btn.disabled = false;
                 }
+            });
+        });
+        container.querySelectorAll('.approval-branch-select').forEach(sel => {
+            sel.addEventListener('change', () => {
+                const inp = sel.closest('tr').querySelector('.approval-bill-input');
+                const last = lastByBranch.get(sel.value);
+                inp.disabled = !sel.value;
+                inp.placeholder = !sel.value ? 'Select branch first' : (last == null ? 'Bill no.' : String(last + 1));
+                if (sel.value) inp.focus();
             });
         });
         container.querySelectorAll('.approval-bill-input').forEach(inp => {
