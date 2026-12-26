@@ -17,6 +17,7 @@ import {
 } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
 import { toMin, hhmm, isYmd, alarmsFor } from "./staffAttendanceRules.js";
+import { checkLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
 
@@ -252,6 +253,21 @@ router.post("/mark", requireAdmin, async (req, res, next) => {
       : await dbPool.query(`SELECT id, instructor_name AS name FROM instructors WHERE id = ? AND school_id = ?`, [person_id, req.schoolId]);
     if (!person) return res.json({ success: false, error: "Person not found" });
 
+    // Lock: once someone is marked present/absent for a day, changing it
+    // needs the admin lock password.
+    const [[existing]] = await dbPool.query(
+      `SELECT status FROM staff_daily_status WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
+      [req.schoolId, person_type, person.id, date]
+    );
+    if (existing && existing.status !== status && !checkLockPassword(req.body?.password)) {
+      return res.json({
+        success: false, locked: true,
+        error: req.body?.password
+          ? "Incorrect password"
+          : `${person.name} is already marked ${existing.status}. Enter the admin password to change it.`,
+      });
+    }
+
     await dbPool.query(
       `INSERT INTO staff_daily_status (school_id, person_type, person_id, person_name, date, status, note, marked_by_id, marked_by_type, marked_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
@@ -301,6 +317,12 @@ router.delete("/mark", requireAdmin, async (req, res, next) => {
   const { person_type, person_id, date } = req.body || {};
   try {
     if (!isYmd(date)) return res.json({ success: false, error: "Date required" });
+    if (!checkLockPassword(req.body?.password)) {
+      return res.json({
+        success: false, locked: true,
+        error: req.body?.password ? "Incorrect password" : "Enter the admin password to clear a marked attendance.",
+      });
+    }
     await dbPool.query(
       `DELETE FROM staff_daily_status WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
       [req.schoolId, person_type, person_id, date]

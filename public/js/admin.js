@@ -248,7 +248,7 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                             ${rows.map(b => `
                                 <tr id="booking-${b.id}">
                                     <td>${b.id}</td>
-                                    <td>${b.bill_no ?? '-'}</td>
+                                    <td>${b.bill_no ?? '-'}${b.bill_no != null && b.bill_branch ? `<br><small style="color:#6b7280">${b.bill_branch}</small>` : ''}</td>
                                     <td>
                                         <a href="details.html?id=${b.id}" class="customer-link">
                                             ${b.customer_name || '-'}

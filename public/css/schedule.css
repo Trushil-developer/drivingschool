@@ -1074,3 +1074,18 @@
         margin-left: auto;
     }
 }
+
+/* No-show reminder: Active student absent / unmarked on the last 3+ lesson days */
+.slot-noshow {
+    background-color: #ffedd5 !important;
+    color: #9a3412;
+    font-weight: 600;
+    box-shadow: inset 0 0 0 2px #fb923c;
+}
+#scheduleTabWrapper .slot-noshow-label {
+    display: block;
+    font-size: 10px;
+    font-weight: 700;
+    color: #c2410c;
+    margin-top: 2px;
+}

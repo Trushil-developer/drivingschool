@@ -419,6 +419,35 @@ window.renderScheduleModule = function(tableWrap) {
 
                     const allBranchBookings = [...branchBookings, ...completedOnDate];
 
+                    // ── No-show reminder: an Active student who hasn't been present on
+                    // their last NO_SHOW_DAYS lesson days (Sundays skipped) gets an amber
+                    // slot so office staff know to call them. Counted back from the
+                    // viewed date (or today, when looking ahead), only over days since
+                    // they started / came back from hold.
+                    const NO_SHOW_DAYS = 3;
+                    const todayStr = localDateStr(new Date());
+                    const refStr = dateStr < todayStr ? dateStr : todayStr;
+                    const noShowStreak = {};
+                    branchBookings.forEach(b => {
+                        if ((b.attendance_status || '').trim().toLowerCase() !== 'active') return;
+                        const days = attendanceMap[b.id] || {};
+                        const cameOn = ds => Object.values(days[ds] || {}).some(v => v > 0);
+                        if (cameOn(refStr)) return;
+                        const startStr = localDateStr(new Date(b.starting_from));
+                        const sinceStr = b.resume_from && b.resume_from > startStr ? b.resume_from : startStr;
+                        const [y, m, d] = refStr.split('-').map(Number);
+                        const cursor = new Date(Date.UTC(y, m - 1, d));
+                        let streak = 0;
+                        for (let i = 0; i < 60; i++) {
+                            cursor.setUTCDate(cursor.getUTCDate() - 1);
+                            if (cursor.getUTCDay() === 0) continue; // Sunday — school closed
+                            const ds = cursor.toISOString().slice(0, 10);
+                            if (ds < sinceStr || cameOn(ds)) break;
+                            streak++;
+                        }
+                        if (streak >= NO_SHOW_DAYS) noShowStreak[b.id] = streak;
+                    });
+
                     // Build bookedSlots from regular bookings
                     const bookedSlots = {};
                     allBranchBookings.forEach(b => {
@@ -441,7 +470,8 @@ window.renderScheduleModule = function(tableWrap) {
                                 booking_id: b.id,
                                 mobile_no: b.mobile_no || '',
                                 ad_hoc: false,
-                                completed: !!b.completed
+                                completed: !!b.completed,
+                                noShowDays: noShowStreak[b.id] || 0
                             };
                         });
                     });
@@ -623,6 +653,8 @@ window.renderScheduleModule = function(tableWrap) {
                                             if (slot.historical) slotClass += " slot-historical";
                                             if (slot.completed) slotClass += " slot-completed";
                                             if (slot.collision) slotClass += " slot-collision";
+                                            const noShow = slot.noShowDays && !isPresent && !slot.ad_hoc;
+                                            if (noShow) slotClass += " slot-noshow";
 
                                             return `
                                                 <td class="${slotClass}" rowspan="${slot.rowspan}"
@@ -651,6 +683,7 @@ window.renderScheduleModule = function(tableWrap) {
                                                         ${slot.collision
                                                             ? `<span class="slot-replaced-label slot-collision-label" title="This car/time is double-booked — the original slot was not marked absent">⚠ also: ${slot.replacedCustomer}</span>`
                                                             : (slot.replacedCustomer ? `<span class="slot-replaced-label">↩ ${slot.replacedCustomer}</span>` : '')}
+                                                        ${noShow ? `<span class="slot-noshow-label" title="No present mark on the last ${slot.noShowDays} lesson days — call to remind">⚠ Not came ${slot.noShowDays} days — remind</span>` : ''}
                                                     </div>
                                                 </td>`;
                                         }

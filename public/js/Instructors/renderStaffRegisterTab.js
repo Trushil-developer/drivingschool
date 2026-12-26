@@ -74,6 +74,31 @@
         });
     }
 
+    // Lock: a marked day can only be changed with the admin password.
+    // Resolves to the typed password, or null if cancelled.
+    function askLockPassword(title, message) {
+        if (!window.Modal.el) window.Modal.init();
+        return new Promise(resolve => {
+            window.Modal.setContent(`
+                <form class="sa-dialog" id="saPwForm" autocomplete="off">
+                    <h2>🔒 ${esc(title)}</h2>
+                    <p class="sa-muted">${esc(message)}</p>
+                    <input type="password" id="saPwInput" placeholder="Admin password" aria-label="Admin password" required
+                        style="width:100%;box-sizing:border-box;padding:9px 12px;border:1px solid #d1d5db;border-radius:6px;font-size:14px;margin:6px 0 12px">
+                    <div class="sa-dialog-actions">
+                        <button type="submit" class="btn primary">Unlock &amp; change</button>
+                        <button type="button" class="btn sa-btn-ghost" id="saPwCancel">Cancel</button>
+                    </div>
+                </form>`);
+            window.Modal.show();
+            const input = document.getElementById('saPwInput');
+            input.focus();
+            const done = v => { window.Modal.hide(); resolve(v); };
+            document.getElementById('saPwForm').onsubmit = e => { e.preventDefault(); done(input.value || null); };
+            document.getElementById('saPwCancel').onclick = () => done(null);
+        });
+    }
+
     // Duty times + salary editor (also opened from Employees → Duty & Salary).
     window.openStaffDutyModal = async function (personType, personId, name, onSaved) {
         if (!window.Modal.el) window.Modal.init();
@@ -182,7 +207,7 @@
                                             <button class="sa-mark-btn sa-mark-btn--absent ${p.status === 'absent' ? 'is-on' : ''}" data-idx="${idx}" data-status="absent" ${r.can_mark ? '' : 'disabled'}>Absent</button>
                                         </div>
                                         ${p.status
-                                            ? `<div class="sa-muted sa-mark-meta">Marked ${p.marked_at || ''}${p.customers_notified_at ? ` · ${p.customers_notified} customer${p.customers_notified === 1 ? '' : 's'} informed` : ''}${r.can_mark ? ` · <a href="#" class="sa-clear" data-idx="${idx}">clear</a>` : ''}</div>`
+                                            ? `<div class="sa-muted sa-mark-meta">🔒 Marked ${p.marked_at || ''}${p.customers_notified_at ? ` · ${p.customers_notified} customer${p.customers_notified === 1 ? '' : 's'} informed` : ''}${r.can_mark ? ` · <a href="#" class="sa-clear" data-idx="${idx}">clear</a>` : ''}</div>`
                                             : `<div class="sa-muted sa-mark-meta">Not marked · clock data suggests <strong>${p.suggestion}</strong></div>`}
                                     </td>
                                     ${r.can_edit_duty ? `<td><button class="btn sa-duty-btn" data-idx="${idx}">Duty &amp; Salary</button></td>` : ''}
@@ -203,6 +228,12 @@
                     const p = staff[Number(btn.dataset.idx)];
                     const status = btn.dataset.status;
                     if (p.status === status) return;
+                    let password;
+                    if (p.status) {
+                        password = await askLockPassword(`Change ${p.name}'s attendance`,
+                            `Already marked ${p.status} for ${fmtDay(r.date)}. Enter the admin password to change it to ${status}.`);
+                        if (!password) return;
+                    }
                     let notify = false;
                     if (status === 'absent' && p.person_type === 'instructor' && isToday && !p.customers_notified_at) {
                         const ans = await askInformCustomers(p, r.date);
@@ -211,7 +242,7 @@
                     }
                     btn.disabled = true;
                     const res = await api('/api/staff-attendance/mark', 'POST', {
-                        person_type: p.person_type, person_id: p.person_id, date: r.date, status, notify_customers: notify,
+                        person_type: p.person_type, person_id: p.person_id, date: r.date, status, notify_customers: notify, password,
                     });
                     if (!res?.success) { btn.disabled = false; return alert(res?.error || 'Could not save'); }
                     if (notify) alert(res.already_notified ? 'Customers were already informed earlier today.' : `${res.notified} customer${res.notified === 1 ? '' : 's'} informed.`);
@@ -223,8 +254,10 @@
                 a.addEventListener('click', async e => {
                     e.preventDefault();
                     const p = staff[Number(a.dataset.idx)];
-                    if (!confirm(`Clear ${p.name}'s attendance for ${fmtDay(r.date)}?`)) return;
-                    const res = await api('/api/staff-attendance/mark', 'DELETE', { person_type: p.person_type, person_id: p.person_id, date: r.date });
+                    const password = await askLockPassword(`Clear ${p.name}'s attendance`,
+                        `Clear the ${p.status} mark for ${fmtDay(r.date)}? Enter the admin password to continue.`);
+                    if (!password) return;
+                    const res = await api('/api/staff-attendance/mark', 'DELETE', { person_type: p.person_type, person_id: p.person_id, date: r.date, password });
                     if (!res?.success) return alert(res?.error || 'Could not clear');
                     renderDay();
                 });

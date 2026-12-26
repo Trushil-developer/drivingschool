@@ -26,6 +26,13 @@ export function renderDashboardModule(container) {
     Object.values(chartInstances).forEach(chart => chart?.destroy());
     chartInstances = {};
 
+    // Dashboard lock: ask for the owner's password before showing anything.
+    const lock = await window.api('/api/dashboard/lock-status').catch(() => null);
+    if (!lock?.unlocked) {
+      renderDashboardLock(container, renderDashboard);
+      return;
+    }
+
     container.innerHTML = `
       <div class="dashboard">
 
@@ -40,6 +47,8 @@ export function renderDashboardModule(container) {
           <select id="branchFilter" class="branch-select">
               <option value="">All Branches</option>
           </select>
+
+          <button type="button" id="dashboardLockBtn" class="dashboard-lock-btn" title="Lock the dashboard">🔒 Lock</button>
         </div>
 
         <div class="dashboard-cards" id="dashboardCards">
@@ -172,6 +181,11 @@ export function renderDashboardModule(container) {
     const currentMonth = now.toLocaleDateString('en-CA', { timeZone: _IST_TZ }).slice(0, 7);
     monthPicker.value = currentMonth;
 
+    document.getElementById("dashboardLockBtn").addEventListener("click", async () => {
+      await window.api('/api/dashboard/lock', { method: 'POST' }).catch(() => {});
+      renderDashboard();
+    });
+
     // Load branches, heard_about options and initial dashboard
     await loadBranches();
     await loadHeardAboutOptions();
@@ -214,6 +228,44 @@ export function renderDashboardModule(container) {
       await loadAllCharts(params.toString());
     }
   };
+}
+
+function renderDashboardLock(container, onUnlocked) {
+  container.innerHTML = `
+    <div class="dashboard-lock">
+      <form class="dashboard-lock-card" id="dashboardUnlockForm" autocomplete="off">
+        <div class="dashboard-lock-icon" aria-hidden="true">🔒</div>
+        <h3>Dashboard is locked</h3>
+        <p>Enter the admin password to view the dashboard.</p>
+        <input type="password" id="dashboardUnlockPw" placeholder="Password" aria-label="Dashboard password" required>
+        <div class="dashboard-lock-error" id="dashboardUnlockErr" role="alert"></div>
+        <button type="submit" class="btn primary">Unlock</button>
+      </form>
+    </div>`;
+  const form = document.getElementById('dashboardUnlockForm');
+  const pw = document.getElementById('dashboardUnlockPw');
+  const err = document.getElementById('dashboardUnlockErr');
+  pw.focus();
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const btn = form.querySelector('button');
+    btn.disabled = true;
+    err.textContent = '';
+    try {
+      const r = await window.api('/api/dashboard/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pw.value }),
+      });
+      if (!r?.success) throw new Error(r?.error || 'Incorrect password');
+      onUnlocked();
+    } catch (ex) {
+      err.textContent = ex.message;
+      pw.value = '';
+      pw.focus();
+      btn.disabled = false;
+    }
+  });
 }
 
 async function loadDashboardData(query = "") {

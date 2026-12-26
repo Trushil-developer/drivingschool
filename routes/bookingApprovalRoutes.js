@@ -2,10 +2,11 @@
 //
 // Every new booking (website or office) is created 'Unapproved': it holds no
 // slot and stays out of the schedule, reminders and the apps. An admin or
-// manager approves it by giving it the bill number from the paper bill book.
-// Bill numbers are unique per school and may be at most 5 away from the
-// highest number issued so far, so a typo (or a skipped page) is caught
-// before it breaks the sequence.
+// manager approves it by picking the branch whose paper bill book was used and
+// giving the bill number from it. Every branch has its own book, so a number
+// is unique within its branch (another branch may use the same number) and
+// may be at most 5 away from the highest number issued in that branch, so a
+// typo (or a skipped page) is caught before it breaks the sequence.
 import express from "express";
 import {
   dbPool, requireAdmin, computeAttendanceStatus, checkSlotConflicts, logAudit,
@@ -20,29 +21,55 @@ function canApprove(req) {
   return ['admin', 'manager'].includes(req.session?.adminRole);
 }
 
-async function lastBillNo(conn, schoolId, lock = false) {
+async function lastBillNo(conn, schoolId, billBranch, lock = false) {
   const [[row]] = await conn.query(
-    `SELECT MAX(bill_no) AS last FROM bookings WHERE school_id = ? ${lock ? 'FOR UPDATE' : ''}`,
-    [schoolId]
+    `SELECT MAX(bill_no) AS last FROM bookings WHERE school_id = ? AND bill_branch = ? ${lock ? 'FOR UPDATE' : ''}`,
+    [schoolId, billBranch]
   );
   return row?.last == null ? null : Number(row.last);
 }
 
-// Returns an error message, or null when `billNo` is acceptable.
-export async function validateBillNo(conn, schoolId, billNo, { lock = false, excludeBookingId = null } = {}) {
+// Highest bill number per branch bill book: { [branch_name]: last | null }.
+async function lastBillNoByBranch(schoolId) {
+  const [branches] = await dbPool.query(
+    `SELECT branch_name FROM branches WHERE school_id = ? ORDER BY branch_name`, [schoolId]
+  );
+  const [rows] = await dbPool.query(
+    `SELECT bill_branch, MAX(bill_no) AS last FROM bookings
+     WHERE school_id = ? AND bill_branch IS NOT NULL GROUP BY bill_branch`, [schoolId]
+  );
+  const last = new Map(rows.map(r => [String(r.bill_branch).toLowerCase(), Number(r.last)]));
+  return branches.map(b => ({ branch: b.branch_name, last_bill_no: last.get(b.branch_name.toLowerCase()) ?? null }));
+}
+
+// The branch as spelled in the branches table, or null if it isn't one.
+async function resolveBillBranch(conn, schoolId, name) {
+  const clean = String(name ?? '').trim();
+  if (!clean) return null;
+  const [[row]] = await conn.query(
+    `SELECT branch_name FROM branches WHERE school_id = ? AND LOWER(TRIM(branch_name)) = LOWER(?) LIMIT 1`,
+    [schoolId, clean]
+  );
+  return row?.branch_name ?? null;
+}
+
+// Returns an error message, or null when `billNo` is acceptable for the
+// `billBranch` bill book.
+export async function validateBillNo(conn, schoolId, billBranch, billNo, { lock = false, excludeBookingId = null } = {}) {
+  if (!billBranch) return 'Select the branch whose bill book this bill is from';
   if (!Number.isInteger(billNo) || billNo <= 0) return 'Enter a valid bill number (whole number above 0)';
   const [[dup]] = await conn.query(
-    `SELECT id, customer_name FROM bookings WHERE school_id = ? AND bill_no = ? ${excludeBookingId ? 'AND id <> ?' : ''} LIMIT 1`,
-    excludeBookingId ? [schoolId, billNo, excludeBookingId] : [schoolId, billNo]
+    `SELECT id, customer_name FROM bookings WHERE school_id = ? AND bill_branch = ? AND bill_no = ? ${excludeBookingId ? 'AND id <> ?' : ''} LIMIT 1`,
+    excludeBookingId ? [schoolId, billBranch, billNo, excludeBookingId] : [schoolId, billBranch, billNo]
   );
-  if (dup) return `Bill no. ${billNo} is already used by booking #${dup.id} (${dup.customer_name || 'no name'})`;
-  const last = await lastBillNo(conn, schoolId, lock);
-  if (last == null) return null; // first bill ever — any starting number
+  if (dup) return `${billBranch} bill no. ${billNo} is already used by booking #${dup.id} (${dup.customer_name || 'no name'})`;
+  const last = await lastBillNo(conn, schoolId, billBranch, lock);
+  if (last == null) return null; // first bill in this branch's book — any starting number
   if (billNo > last + BILL_NO_MAX_GAP) {
-    return `Bill no. ${billNo} is too far ahead — the last bill was ${last}, so the next one must be between ${last + 1} and ${last + BILL_NO_MAX_GAP}`;
+    return `${billBranch} bill no. ${billNo} is too far ahead — the last ${billBranch} bill was ${last}, so the next one must be between ${last + 1} and ${last + BILL_NO_MAX_GAP}`;
   }
   if (billNo < last - BILL_NO_MAX_GAP) {
-    return `Bill no. ${billNo} is too far behind the last bill (${last}). Check the number and try again`;
+    return `${billBranch} bill no. ${billNo} is too far behind the last ${billBranch} bill (${last}). Check the number and try again`;
   }
   return null;
 }
@@ -60,12 +87,10 @@ router.get("/", requireAdmin, async (req, res, next) => {
        ORDER BY created_at ASC, id ASC`,
       [req.schoolId]
     );
-    const last = await lastBillNo(dbPool, req.schoolId);
     res.json({
       success: true,
       bookings: rows,
-      last_bill_no: last,
-      next_bill_no: last == null ? null : last + 1,
+      bill_books: await lastBillNoByBranch(req.schoolId),
       max_gap: BILL_NO_MAX_GAP,
       can_approve: canApprove(req),
     });
@@ -89,7 +114,7 @@ router.post("/:id/approve", requireAdmin, async (req, res, next) => {
   const id = Number(req.params.id);
   const billNo = Number(String(req.body?.bill_no ?? '').trim());
   const conn = await dbPool.getConnection();
-  let booking;
+  let booking, billBranch;
   try {
     await conn.beginTransaction();
     [[booking]] = await conn.query(
@@ -102,7 +127,8 @@ router.post("/:id/approve", requireAdmin, async (req, res, next) => {
       return res.json({ success: false, error: `This booking is already approved${booking.bill_no ? ` (bill no. ${booking.bill_no})` : ''}` });
     }
 
-    const billError = await validateBillNo(conn, req.schoolId, billNo, { lock: true });
+    billBranch = await resolveBillBranch(conn, req.schoolId, req.body?.bill_branch);
+    const billError = await validateBillNo(conn, req.schoolId, billBranch, billNo, { lock: true });
     if (billError) { await conn.rollback(); return res.json({ success: false, error: billError }); }
 
     // Unapproved bookings don't hold slots, so the slot may have been taken
@@ -121,22 +147,22 @@ router.post("/:id/approve", requireAdmin, async (req, res, next) => {
     const newStatus = computeAttendanceStatus(booking);
     await conn.query(
       `UPDATE bookings
-       SET bill_no = ?, attendance_status = ?, approved_at = NOW(), approved_by_id = ?, approved_by_type = ?
+       SET bill_no = ?, bill_branch = ?, attendance_status = ?, approved_at = NOW(), approved_by_id = ?, approved_by_type = ?
        WHERE id = ?`,
-      [billNo, newStatus, req.session.adminId, req.session.adminRole, id]
+      [billNo, billBranch, newStatus, req.session.adminId, req.session.adminRole, id]
     );
     await conn.commit();
   } catch (err) {
     await conn.rollback().catch(() => {});
     if (err.code === 'ER_DUP_ENTRY') {
-      return res.json({ success: false, error: `Bill no. ${billNo} was just used by another booking` });
+      return res.json({ success: false, error: `${billBranch} bill no. ${billNo} was just used by another booking` });
     }
     return next(err);
   } finally {
     conn.release();
   }
 
-  await logAudit(req, { action: 'booking.approve', entityType: 'booking', entityId: id, details: { bill_no: billNo } });
+  await logAudit(req, { action: 'booking.approve', entityType: 'booking', entityId: id, details: { bill_no: billNo, bill_branch: billBranch } });
 
   // Now it's on the schedule: tell the instructor.
   if (booking.instructor_name) {
@@ -155,7 +181,7 @@ router.post("/:id/approve", requireAdmin, async (req, res, next) => {
     })().catch(err => console.error('APPROVED BOOKING PUSH ERROR:', err));
   }
 
-  res.json({ success: true, booking_id: id, bill_no: billNo });
+  res.json({ success: true, booking_id: id, bill_no: billNo, bill_branch: billBranch });
 });
 
 export default router;
