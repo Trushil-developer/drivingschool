@@ -12,6 +12,7 @@ import {
   dbPool, requireAdmin, computeAttendanceStatus, checkSlotConflicts, logAudit,
 } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
+import { checkLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
 
@@ -182,6 +183,60 @@ router.post("/:id/approve", requireAdmin, async (req, res, next) => {
   }
 
   res.json({ success: true, booking_id: id, bill_no: billNo, bill_branch: billBranch });
+});
+
+// Correct an approved booking's bill book branch / number. Needs the admin
+// lock password; the number must still be unique within its branch, but the
+// ±BILL_NO_MAX_GAP rule is skipped so an old bill can be fixed.
+router.put("/:id/bill", requireAdmin, async (req, res, next) => {
+  if (!canApprove(req)) {
+    return res.status(403).json({ success: false, error: 'Only an admin or manager can change a bill number' });
+  }
+  if (!checkLockPassword(req.body?.password)) {
+    return res.json({ success: false, locked: true, error: req.body?.password ? 'Incorrect password' : 'Enter the admin password to change the bill number' });
+  }
+  const id = Number(req.params.id);
+  const billNo = Number(String(req.body?.bill_no ?? '').trim());
+  const conn = await dbPool.getConnection();
+  let booking, billBranch;
+  try {
+    await conn.beginTransaction();
+    [[booking]] = await conn.query(
+      `SELECT id, bill_no, bill_branch, attendance_status FROM bookings WHERE id = ? AND school_id = ? FOR UPDATE`,
+      [id, req.schoolId]
+    );
+    if (!booking) { await conn.rollback(); return res.json({ success: false, error: 'Booking not found' }); }
+    if (booking.attendance_status === 'Unapproved') {
+      await conn.rollback();
+      return res.json({ success: false, error: 'This booking is not approved yet — approve it from All Bookings' });
+    }
+    billBranch = await resolveBillBranch(conn, req.schoolId, req.body?.bill_branch);
+    if (!billBranch) { await conn.rollback(); return res.json({ success: false, error: 'Select the branch whose bill book this bill is from' }); }
+    if (!Number.isInteger(billNo) || billNo <= 0) { await conn.rollback(); return res.json({ success: false, error: 'Enter a valid bill number (whole number above 0)' }); }
+    const [[dup]] = await conn.query(
+      `SELECT id, customer_name FROM bookings WHERE school_id = ? AND bill_branch = ? AND bill_no = ? AND id <> ? LIMIT 1`,
+      [req.schoolId, billBranch, billNo, id]
+    );
+    if (dup) {
+      await conn.rollback();
+      return res.json({ success: false, error: `${billBranch} bill no. ${billNo} is already used by booking #${dup.id} (${dup.customer_name || 'no name'})` });
+    }
+    await conn.query(`UPDATE bookings SET bill_no = ?, bill_branch = ? WHERE id = ?`, [billNo, billBranch, id]);
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.json({ success: false, error: `${billBranch} bill no. ${billNo} was just used by another booking` });
+    }
+    return next(err);
+  } finally {
+    conn.release();
+  }
+  await logAudit(req, {
+    action: 'booking.bill_edit', entityType: 'booking', entityId: id,
+    details: { from: { bill_no: booking.bill_no, bill_branch: booking.bill_branch }, to: { bill_no: billNo, bill_branch: billBranch } },
+  });
+  res.json({ success: true, bill_no: billNo, bill_branch: billBranch });
 });
 
 export default router;
