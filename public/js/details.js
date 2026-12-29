@@ -91,6 +91,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     <th>ID</th>
                     <td>${booking.id}</td>
                 </tr>
+                ${billRowHtml()}
                 <tr>
                     <th>Attendance Status</th>
                     <td class="status-${booking.attendance_status.toLowerCase()}" data-key="attendance_status">
@@ -146,7 +147,9 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     'allotted_time',
                     'allotted_time2',
                     'allotted_time3',
-                    'allotted_time4'
+                    'allotted_time4',
+                    'bill_no',
+                    'bill_branch'
                 ].includes(key)) continue;
 
                 let value = booking[key];
@@ -242,6 +245,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
 
             attendanceBtn.onclick = () => openAttendanceHistory(booking);
             wireCompletionButtons();
+            wireBillEdit();
 
             // ------------------- Certificate Row -------------------
             detailsTable.insertAdjacentHTML("beforeend", `
@@ -306,6 +310,78 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                 </tr>`;
         }
         return '';
+    }
+
+    // Bill number row. Approved bookings can have their bill book branch /
+    // number corrected here with the admin lock password (server re-checks).
+    function billRowHtml() {
+        const canEdit = ['admin', 'manager'].includes(viewerRole) && booking.attendance_status !== 'Unapproved';
+        const value = booking.bill_no != null
+            ? `${escapeHtml(booking.bill_no)}${booking.bill_branch ? ` <span style="color:#6b7280">(${escapeHtml(booking.bill_branch)} bill book)</span>` : ''}`
+            : (booking.attendance_status === 'Unapproved' ? 'Not approved yet' : '-');
+        return `
+            <tr>
+                <th>Bill No.</th>
+                <td id="billCell">
+                    <span id="billValue">${value}</span>
+                    ${canEdit ? `<button type="button" id="editBillBtn" class="btn" style="margin-left:8px;">🔒 Edit bill no.</button>` : ''}
+                    <form id="billEditForm" autocomplete="off" style="display:none;margin-top:8px;gap:8px;flex-wrap:wrap;align-items:center;">
+                        <select id="billBranchInput" aria-label="Bill book branch" required><option value="">Select branch</option></select>
+                        <input type="number" id="billNoInput" min="1" step="1" placeholder="Bill no." aria-label="Bill number" required style="width:110px">
+                        <input type="password" id="billPwInput" placeholder="Admin password" aria-label="Admin password" required style="width:150px">
+                        <button type="submit" class="btn btn-success">Save</button>
+                        <button type="button" id="billCancelBtn" class="btn">Cancel</button>
+                        <div id="billEditErr" role="alert" style="flex-basis:100%;color:#dc2626;font-size:13px;"></div>
+                    </form>
+                </td>
+            </tr>`;
+    }
+
+    function wireBillEdit() {
+        const btn = document.getElementById('editBillBtn');
+        if (!btn) return;
+        const form = document.getElementById('billEditForm');
+        const branchSel = document.getElementById('billBranchInput');
+        const noInput = document.getElementById('billNoInput');
+        const pwInput = document.getElementById('billPwInput');
+        const err = document.getElementById('billEditErr');
+        btn.addEventListener('click', async () => {
+            btn.style.display = 'none';
+            form.style.display = 'flex';
+            err.textContent = '';
+            try {
+                const r = await window.api('/api/branches');
+                branchSel.innerHTML = '<option value="">Select branch</option>' + (r.branches || [])
+                    .map(b => `<option value="${escapeHtml(b.branch_name)}">${escapeHtml(b.branch_name)}</option>`).join('');
+            } catch (_) {}
+            branchSel.value = booking.bill_branch || '';
+            noInput.value = booking.bill_no ?? '';
+            pwInput.value = '';
+            (branchSel.value ? noInput : branchSel).focus();
+        });
+        document.getElementById('billCancelBtn').addEventListener('click', () => {
+            form.style.display = 'none';
+            btn.style.display = '';
+        });
+        form.addEventListener('submit', async e => {
+            e.preventDefault();
+            err.textContent = '';
+            const submit = form.querySelector('button[type="submit"]');
+            submit.disabled = true;
+            try {
+                const r = await window.api(`/api/booking-approvals/${id}/bill`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ bill_branch: branchSel.value, bill_no: noInput.value.trim(), password: pwInput.value }),
+                });
+                if (!r?.success) throw new Error(r?.error || 'Could not save the bill number');
+                await loadBooking();
+            } catch (ex) {
+                err.textContent = ex.message;
+                pwInput.value = '';
+                submit.disabled = false;
+            }
+        });
     }
 
     function wireCompletionButtons() {
