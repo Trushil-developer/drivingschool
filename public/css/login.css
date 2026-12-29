@@ -101,6 +101,67 @@ body {
     border-radius: 20px;
 }
 
+/* Sign-in method tabs */
+.login-tabs {
+    display: flex;
+    gap: 6px;
+    margin: 20px 32px 0;
+    padding: 4px;
+    background: #f3f4f6;
+    border-radius: 10px;
+}
+
+.login-tabs[hidden] { display: none; }
+
+.login-tab {
+    flex: 1;
+    padding: 9px;
+    border: none;
+    border-radius: 8px;
+    background: none;
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: #6b7280;
+    cursor: pointer;
+}
+
+.login-tab[aria-selected="true"] {
+    background: #fff;
+    color: #0d47a1;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.login-tab:focus-visible,
+.link-btn:focus-visible {
+    outline: 2px solid #1565c0;
+    outline-offset: 2px;
+}
+
+form[hidden], .field[hidden] { display: none; }
+
+.login-hint {
+    margin: 0 0 8px;
+    font-size: 0.85rem;
+    color: #4b5563;
+}
+
+.login-links {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 8px;
+}
+
+.link-btn {
+    background: none;
+    border: none;
+    padding: 2px 0;
+    font-size: 0.82rem;
+    color: #1565c0;
+    cursor: pointer;
+}
+
+.link-btn:hover { text-decoration: underline; }
+
 /* Form body */
 form {
     padding: 28px 32px 24px;

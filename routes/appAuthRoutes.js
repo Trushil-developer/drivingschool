@@ -1,0 +1,326 @@
+// One sign-in for everyone: email + a 6-digit code sent to that email.
+//
+//   POST /api/auth/email/send    { email, purpose: 'login'|'register', full_name?, client: 'app'|'web' }
+//   POST /api/auth/email/verify  { email, code, full_name?, client }
+//   GET  /api/auth/me
+//   POST /api/auth/student-booking  { booking_id }   student: switch to another of their bookings
+//   POST /api/auth/delete-account                   customer: delete their own app account
+//
+// The server decides the role from the email (see emailIdentity.js), never
+// the client. Registering always makes a normal customer; staff exist only
+// once an admin adds them on the website. Sessions use the same shape as the
+// old logins, so every existing endpoint keeps working:
+//   staff    → adminLoggedIn / adminId / adminRole / school_id
+//   customer → examUser { id, email, full_name, school_id, login_booking_id? }
+import express from "express";
+import crypto from "crypto";
+import { sign as cookieSign } from "cookie-signature";
+import { dbPool } from "../server.js";
+import { generateOTP } from "../public/utils/otpUtils.js";
+import { sendOtpEmail, sendAppOtpEmail } from "../public/service/sesEmail.service.js";
+import { normalizeEmail, isValidEmail, resolveEmailOwner, BLOCKED_MESSAGES } from "./emailIdentity.js";
+
+const router = express.Router();
+
+const CODE_MINUTES = 10;
+const MAX_SENDS_PER_HOUR = 5;      // per email
+const MAX_SENDS_PER_IP_HOUR = 30;
+const RESEND_AFTER_SECONDS = 30;
+const MAX_TRIES = 5;
+const ACTIVE_STATUSES = ["Active", "Pending", "Hold"];
+
+// App Store / Play reviewers can't receive our emails: this one address gets a
+// fixed code and no email. Customer accounts only; unset both to turn it off.
+function reviewCode(email) {
+  const e = normalizeEmail(process.env.APP_REVIEW_EMAIL);
+  const code = String(process.env.APP_REVIEW_CODE || "");
+  return e && /^\d{6}$/.test(code) && e === email ? code : null;
+}
+
+const fail = (res, error, extra = {}, status = 200) => res.status(status).json({ success: false, error, ...extra });
+
+function sessionTokenFor(req) {
+  const signed = "s:" + cookieSign(req.session.id, process.env.SESSION_SECRET);
+  return `session_cookie=${encodeURIComponent(signed)}`;
+}
+
+const saveSession = req => new Promise((resolve, reject) => req.session.save(err => (err ? reject(err) : resolve())));
+// A fresh session id on every sign-in, so an id someone saw before login is worthless after.
+const regenerateSession = req => new Promise((resolve, reject) => req.session.regenerate(err => (err ? reject(err) : resolve())));
+
+async function activeAccount(email) {
+  const [[row]] = await dbPool.query(
+    "SELECT id, email, full_name, mobile_no, school_id FROM exam_users WHERE email = ? AND deleted_at IS NULL LIMIT 1",
+    [email]);
+  return row || null;
+}
+
+function cleanName(name) {
+  const n = String(name ?? "").replace(/\s+/g, " ").trim();
+  return n.length >= 2 && n.length <= 100 ? n : null;
+}
+
+/* ── Send a code ─────────────────────────────────────────────────────────── */
+router.post("/email/send", async (req, res, next) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const purpose = req.body?.purpose === "register" ? "register" : "login";
+    const client = req.body?.client === "web" ? "web" : "app";
+    if (!isValidEmail(email)) return fail(res, "Enter a valid email address");
+
+    const owner = await resolveEmailOwner(email);
+    if (owner.kind === "blocked") return fail(res, BLOCKED_MESSAGES[owner.reason], { code: "BLOCKED" });
+
+    if (client === "web") {
+      if (owner.kind !== "admin" && owner.kind !== "manager") {
+        return fail(res, "This email isn't an admin or manager account.", { code: "NOT_STAFF" });
+      }
+    } else if (owner.kind === "customer") {
+      const account = await activeAccount(email);
+      if (purpose === "login" && !account) {
+        return fail(res, "No account found for this email. Please register.", { code: "NO_ACCOUNT" });
+      }
+      if (purpose === "register" && !account && !cleanName(req.body?.full_name)) {
+        return fail(res, "Enter your full name");
+      }
+    }
+
+    const [[byEmail]] = await dbPool.query(
+      `SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at,
+              TIMESTAMPDIFF(SECOND, MAX(created_at), NOW()) AS secs_since
+       FROM email_otps WHERE email = ? AND created_at > NOW() - INTERVAL 1 HOUR`, [email]);
+    if (byEmail.cnt >= MAX_SENDS_PER_HOUR) return fail(res, "Too many codes sent to this email. Try again in an hour.", { code: "RATE_LIMIT" }, 429);
+    if (byEmail.last_at && byEmail.secs_since < RESEND_AFTER_SECONDS) {
+      return fail(res, `Wait ${RESEND_AFTER_SECONDS - byEmail.secs_since} seconds before asking for a new code.`, { code: "RATE_LIMIT", retry_after: RESEND_AFTER_SECONDS - byEmail.secs_since }, 429);
+    }
+    const [[byIp]] = await dbPool.query(
+      "SELECT COUNT(*) AS cnt FROM email_otps WHERE ip_address = ? AND created_at > NOW() - INTERVAL 1 HOUR", [req.ip]);
+    if (byIp.cnt >= MAX_SENDS_PER_IP_HOUR) return fail(res, "Too many codes requested. Try again later.", { code: "RATE_LIMIT" }, 429);
+
+    const fixed = owner.kind === "customer" && client === "app" ? reviewCode(email) : null;
+    const code = fixed || generateOTP(6);
+
+    // Only the newest code works.
+    await dbPool.query("UPDATE email_otps SET expires_at = NOW() WHERE email = ? AND verified = 0 AND expires_at > NOW()", [email]);
+    await dbPool.query(
+      `INSERT INTO email_otps (email, otp, purpose, expires_at, attempts, resend_count, last_sent_at, ip_address, school_id)
+       VALUES (?, ?, ?, NOW() + INTERVAL ${CODE_MINUTES} MINUTE, 0, 0, NOW(), ?, ?)`,
+      [email, code, `${client}_${purpose}`, req.ip, owner.schoolId || owner.admin?.school_id || owner.instructor?.school_id || 1]);
+
+    if (fixed) {
+      // review account: no email
+    } else if (process.env.NODE_ENV !== "production" && process.env.AUTH_DEV_LOG_CODES === "1") {
+      console.log(`[auth] dev code for ${email}: ${code}`);   // local testing only
+    } else {
+      try {
+        if (client === "web") await sendOtpEmail(email, code);
+        else await sendAppOtpEmail(email, code);
+      } catch (err) {
+        console.error("AUTH SEND EMAIL ERROR:", err);
+        // Not sent: drop it so it doesn't count against the user's limit.
+        await dbPool.query("DELETE FROM email_otps WHERE email = ? AND otp = ? AND verified = 0", [email, code]);
+        return fail(res, "We couldn't send the email right now. Please try again in a minute.", { code: "SEND_FAILED" }, 503);
+      }
+    }
+    res.json({ success: true, expires_in: CODE_MINUTES * 60, resend_after: RESEND_AFTER_SECONDS });
+  } catch (err) {
+    console.error("AUTH SEND CODE ERROR:", err);
+    next(err);
+  }
+});
+
+/* ── Check a code and sign in ────────────────────────────────────────────── */
+async function checkCode(email, code) {
+  const [[row]] = await dbPool.query(
+    `SELECT id, otp, attempts FROM email_otps
+     WHERE email = ? AND verified = 0 AND expires_at > NOW()
+     ORDER BY id DESC LIMIT 1`, [email]);
+  if (!row) return { ok: false, error: "This code has expired. Ask for a new one.", code: "EXPIRED" };
+  if (row.attempts >= MAX_TRIES) return { ok: false, error: "Too many wrong codes. Ask for a new one.", code: "EXPIRED" };
+
+  const given = Buffer.from(String(code ?? "").trim());
+  const want = Buffer.from(String(row.otp));
+  const match = given.length === want.length && crypto.timingSafeEqual(given, want);
+  if (!match) {
+    await dbPool.query("UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?", [row.id]);
+    const left = MAX_TRIES - row.attempts - 1;
+    if (left <= 0) {
+      await dbPool.query("UPDATE email_otps SET expires_at = NOW() WHERE id = ?", [row.id]);
+      return { ok: false, error: "Too many wrong codes. Ask for a new one.", code: "EXPIRED" };
+    }
+    return { ok: false, error: `Wrong code (${left} ${left === 1 ? "try" : "tries"} left)`, code: "WRONG_CODE" };
+  }
+  // Mark used in the same statement that checks it's still unused, so one code signs in once.
+  const [r] = await dbPool.query("UPDATE email_otps SET verified = 1 WHERE id = ? AND verified = 0", [row.id]);
+  if (!r.affectedRows) return { ok: false, error: "This code has already been used. Ask for a new one.", code: "EXPIRED" };
+  return { ok: true };
+}
+
+const studentBookingList = bookings => bookings.map(b => ({
+  id: b.id, customer_name: b.customer_name, branch: b.branch, attendance_status: b.attendance_status,
+}));
+
+function pickBooking(bookings) {
+  return bookings.find(b => ACTIVE_STATUSES.includes(b.attendance_status)) || bookings[0];
+}
+
+// Customer row for a verified email. A student who used the old booking-ID
+// login has their exam history on a placeholder row (booking{id}@student.local):
+// move it to their real email instead of starting over.
+async function upsertCustomer(email, { fullName, mobile, schoolId, bookings }) {
+  let account = await activeAccount(email);
+  if (!account && bookings?.length) {
+    const legacy = bookings.map(b => `booking${b.id}@student.local`);
+    const [[old]] = await dbPool.query(
+      "SELECT id FROM exam_users WHERE email IN (?) AND deleted_at IS NULL ORDER BY last_seen_at DESC LIMIT 1", [legacy]);
+    if (old) {
+      await dbPool.query("UPDATE exam_users SET email = ? WHERE id = ?", [email, old.id]);
+      account = await activeAccount(email);
+    }
+  }
+  if (!account) {
+    await dbPool.query(
+      `INSERT INTO exam_users (email, full_name, mobile_no, school_id, source, app_registered_at, first_verified_at, last_seen_at, last_login_at)
+       VALUES (?, ?, ?, ?, ?, NOW(), NOW(), NOW(), NOW())`,
+      [email, fullName, mobile || null, schoolId, bookings?.length ? "student" : "app_register"]);
+  } else {
+    await dbPool.query(
+      `UPDATE exam_users SET last_seen_at = NOW(), last_login_at = NOW(),
+              app_registered_at = COALESCE(app_registered_at, NOW()),
+              source = ?,
+              full_name = COALESCE(?, full_name), mobile_no = COALESCE(mobile_no, ?), school_id = ?
+       WHERE id = ?`,
+      [bookings?.length ? "student" : "app_register",
+       bookings?.length ? fullName : (account.full_name ? null : fullName), mobile || null, schoolId, account.id]);
+  }
+  return activeAccount(email);
+}
+
+router.post("/email/verify", async (req, res, next) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    const client = req.body?.client === "web" ? "web" : "app";
+    if (!isValidEmail(email)) return fail(res, "Enter a valid email address");
+    if (!/^\d{6}$/.test(String(req.body?.code ?? "").trim())) return fail(res, "Enter the 6-digit code from the email", { code: "WRONG_CODE" });
+
+    // Resolve again: the school's records may have changed since the code was sent.
+    const owner = await resolveEmailOwner(email);
+    if (owner.kind === "blocked") return fail(res, BLOCKED_MESSAGES[owner.reason], { code: "BLOCKED" });
+    if (client === "web" && owner.kind !== "admin" && owner.kind !== "manager") {
+      return fail(res, "This email isn't an admin or manager account.", { code: "NOT_STAFF" });
+    }
+    const existing = owner.kind === "customer" ? await activeAccount(email) : null;
+    if (owner.kind === "customer" && !existing && !cleanName(req.body?.full_name)) {
+      return fail(res, "No account found for this email. Please register.", { code: "NO_ACCOUNT" });
+    }
+
+    const check = await checkCode(email, req.body.code);
+    if (!check.ok) return fail(res, check.error, { code: check.code });
+
+    await regenerateSession(req);
+    req.session.loginMethod = "email_otp";
+    let body;
+
+    if (owner.kind === "admin") {
+      const a = owner.admin;
+      Object.assign(req.session, { adminLoggedIn: true, adminId: a.id, adminRole: "admin", school_id: a.school_id || 1 });
+      body = { role: "admin", user: { id: a.id, name: a.full_name || a.username, email, mobile_no: a.mobile_no } };
+    } else if (owner.kind === "manager" || owner.kind === "instructor") {
+      const i = owner.instructor;
+      Object.assign(req.session, { adminLoggedIn: true, adminId: i.id, school_id: i.school_id || 1 });
+      if (owner.kind === "manager") req.session.adminRole = "manager";
+      body = {
+        role: owner.kind,
+        user: { id: i.id, name: i.instructor_name, email, mobile_no: i.mobile_no, branch: i.branch },
+        // Same shape /api/driver-login returns, for the instructor app.
+        instructor: {
+          id: i.id, name: i.instructor_name, branch: i.branch, employee_no: i.employee_no,
+          mobile_no: i.mobile_no, email: i.email, drivers_license: i.drivers_license, address: i.address,
+        },
+      };
+    } else {
+      const student = owner.kind === "student";
+      const anchor = student ? pickBooking(owner.bookings) : null;
+      const fullName = student ? anchor.customer_name : (existing?.full_name ? null : cleanName(req.body?.full_name));
+      const row = await upsertCustomer(email, {
+        fullName, mobile: anchor?.mobile_no, schoolId: student ? owner.schoolId : 1,
+        bookings: student ? owner.bookings : null,
+      });
+      req.session.examUser = {
+        id: row.id, email: row.email, full_name: row.full_name || null, school_id: row.school_id || 1,
+        ...(student ? { login_booking_id: anchor.id, student_booking_ids: owner.bookings.map(b => b.id) } : {}),
+      };
+      body = {
+        role: "customer",
+        user: { id: row.id, name: row.full_name, email: row.email, mobile_no: row.mobile_no },
+        is_student: student,
+        ...(student ? { active_booking_id: anchor.id, bookings: studentBookingList(owner.bookings) } : {}),
+      };
+    }
+
+    await saveSession(req);
+    res.json({ success: true, sessionToken: sessionTokenFor(req), ...body });
+  } catch (err) {
+    console.error("AUTH VERIFY CODE ERROR:", err);
+    next(err);
+  }
+});
+
+/* ── Who am I (app start-up) ─────────────────────────────────────────────── */
+router.get("/me", async (req, res, next) => {
+  try {
+    const s = req.session;
+    if (s?.adminLoggedIn) {
+      const role = s.adminRole === "admin" ? "admin" : s.adminRole === "manager" ? "manager" : "instructor";
+      return res.json({ success: true, loggedIn: true, role, id: s.adminId });
+    }
+    if (s?.examUser) {
+      const row = await activeAccount(s.examUser.email);
+      if (!row) return res.json({ success: true, loggedIn: false });
+      return res.json({
+        success: true, loggedIn: true, role: "customer",
+        user: { id: row.id, name: row.full_name, email: row.email, mobile_no: row.mobile_no },
+        is_student: !!s.examUser.login_booking_id,
+        active_booking_id: s.examUser.login_booking_id || null,
+      });
+    }
+    res.json({ success: true, loggedIn: false });
+  } catch (err) { next(err); }
+});
+
+/* ── Student: switch between their own bookings (siblings on one email) ── */
+router.post("/student-booking", async (req, res, next) => {
+  try {
+    const eu = req.session?.examUser;
+    const id = Number(req.body?.booking_id);
+    if (!eu?.student_booking_ids?.includes(id)) return fail(res, "That booking isn't linked to your account", {}, 403);
+    eu.login_booking_id = id;
+    await saveSession(req);
+    res.json({ success: true, active_booking_id: id });
+  } catch (err) { next(err); }
+});
+
+/* ── Customer: delete my account (required by Apple and Google) ──────────── */
+// Staff accounts belong to the school and are removed by an admin. A student's
+// bookings are the school's records and stay; only the app account goes.
+router.post("/delete-account", async (req, res, next) => {
+  try {
+    if (req.session?.adminLoggedIn) return fail(res, "Staff accounts are managed by your admin. Ask them to remove it.", {}, 403);
+    const eu = req.session?.examUser;
+    if (!eu) return fail(res, "Not logged in", {}, 401);
+    await dbPool.query(
+      `UPDATE exam_users
+       SET email = CONCAT('deleted-', id, '-', UNIX_TIMESTAMP(), '@deleted.local'),
+           full_name = NULL, mobile_no = NULL, ip_address = NULL, user_agent = NULL, deleted_at = NOW()
+       WHERE id = ? AND deleted_at IS NULL`, [eu.id]);
+    if (req.body?.device_token) {
+      await dbPool.query("DELETE FROM device_push_tokens WHERE token = ?", [String(req.body.device_token)]);
+    }
+    req.session.destroy(err => {
+      if (err) console.error("DELETE ACCOUNT SESSION ERROR:", err);
+      res.json({ success: true });
+    });
+  } catch (err) { next(err); }
+});
+
+export default router;

@@ -151,6 +151,7 @@ window.CommonReady = (async () => {
         packages: 'admin.html?tab=packages',
         exams: 'admin.html?tab=exams',
         appUsage: 'admin.html?tab=appUsage',
+        appUsers: 'admin.html?tab=appUsers',
         cms: 'admin.html?tab=cms',
         expenses: 'admin.html?tab=expenses',
         tripLogs: 'admin.html?tab=tripLogs',

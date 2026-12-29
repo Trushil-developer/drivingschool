@@ -149,6 +149,37 @@ export async function sendOtpEmail(email, otp, expiresAt = null) {
   return ses.send(new SendEmailCommand(params));
 }
 
+// Sign-in code for the mobile app. The app is a neutral brand (not the
+// school's), so this email names only the app. APP_BRAND_NAME sets the name;
+// APP_OTP_FROM the sender, which must be an SES-verified address.
+export async function sendAppOtpEmail(email, otp) {
+  const brand = escapeHtml(process.env.APP_BRAND_NAME || "Book My Drive");
+  const from = process.env.APP_OTP_FROM || `${process.env.APP_BRAND_NAME || "Book My Drive"} <info@dwarkeshdrivingschool.com>`;
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:20px;"><tr><td align="center">
+<table width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#ffffff;border-radius:10px;overflow:hidden;">
+<tr><td style="background:#111827;padding:16px 20px;text-align:center;"><h1 style="margin:0;font-size:20px;color:#ffffff;">${brand}</h1></td></tr>
+<tr><td style="padding:24px;color:#333;">
+<p style="margin-top:0;">Your sign-in code for <b>${escapeHtml(maskEmail(email))}</b>:</p>
+<div style="text-align:center;margin:20px 0;"><span style="display:inline-block;background:#f3f4f6;border:1px dashed #111827;padding:14px 26px;font-size:28px;letter-spacing:8px;font-weight:bold;color:#111827;border-radius:8px;">${escapeHtml(otp)}</span></div>
+<p style="font-size:14px;color:#555;">It works for <b>10 minutes</b>. Never share this code with anyone.</p>
+<p style="font-size:12px;color:#777;margin-bottom:0;">If you didn't ask for this code, you can ignore this email.</p>
+</td></tr></table></td></tr></table></body></html>`;
+  return ses.send(new SendEmailCommand({
+    Source: from,
+    Destination: { ToAddresses: [email] },
+    Message: {
+      Subject: { Data: `${otp} is your ${process.env.APP_BRAND_NAME || "Book My Drive"} code` },
+      Body: {
+        Html: { Charset: "UTF-8", Data: html },
+        Text: { Charset: "UTF-8", Data: `Your sign-in code is ${otp}. It works for 10 minutes. Never share it.` },
+      },
+    },
+  }));
+}
+
 function buildCredentialsEmailHtml({ introHtml, bookingId }) {
   return `
             <!DOCTYPE html>

@@ -473,6 +473,18 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                 hideLoading();
             }
         },
+        appUsers: async () => {
+            showLoading();
+            try {
+                if (typeof window.renderAppUsersModule !== "function") {
+                    tableWrap.innerHTML = '<div class="error">App Users module not loaded</div>';
+                    return;
+                }
+                await window.renderAppUsersModule(tableWrap);
+            } finally {
+                hideLoading();
+            }
+        },
         appSettings: async () => {
             showLoading();
             try {
