@@ -17,7 +17,7 @@ import {
 } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
 import { toMin, hhmm, isYmd, alarmsFor } from "./staffAttendanceRules.js";
-import { checkLockPassword } from "./lockPassword.js";
+import { verifyLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
 
@@ -259,13 +259,14 @@ router.post("/mark", requireAdmin, async (req, res, next) => {
       `SELECT status FROM staff_daily_status WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
       [req.schoolId, person_type, person.id, date]
     );
-    if (existing && existing.status !== status && !checkLockPassword(req.body?.password)) {
-      return res.json({
-        success: false, locked: true,
-        error: req.body?.password
-          ? "Incorrect password"
-          : `${person.name} is already marked ${existing.status}. Enter the admin password to change it.`,
-      });
+    if (existing && existing.status !== status) {
+      const pw = await verifyLockPassword(req, req.body?.password);
+      if (!pw.ok) {
+        return res.json({
+          success: false, locked: true,
+          error: pw.missing ? `${person.name} is already marked ${existing.status}. Enter the admin password to change it.` : pw.error,
+        });
+      }
     }
 
     await dbPool.query(
@@ -317,10 +318,11 @@ router.delete("/mark", requireAdmin, async (req, res, next) => {
   const { person_type, person_id, date } = req.body || {};
   try {
     if (!isYmd(date)) return res.json({ success: false, error: "Date required" });
-    if (!checkLockPassword(req.body?.password)) {
+    const pw = await verifyLockPassword(req, req.body?.password);
+    if (!pw.ok) {
       return res.json({
         success: false, locked: true,
-        error: req.body?.password ? "Incorrect password" : "Enter the admin password to clear a marked attendance.",
+        error: pw.missing ? "Enter the admin password to clear a marked attendance." : pw.error,
       });
     }
     await dbPool.query(

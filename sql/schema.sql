@@ -222,6 +222,19 @@ CALL ensure_column('app_settings', 'label',       "VARCHAR(200) NOT NULL DEFAULT
 CALL ensure_column('app_settings', 'description', "TEXT NULL");
 CALL ensure_column('app_settings', 'updated_at',  "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
 
+-- The owner's lock password (dashboard lock, staff attendance changes, bill
+-- edits, revenue), one per school, set by an admin in App Settings. Only a
+-- bcrypt hash is stored. With no row, the server's ADMIN_LOCK_PASSWORD env
+-- value is used; scripts/resetLockPassword.js deletes the row to fall back.
+CREATE TABLE IF NOT EXISTS lock_passwords (
+    school_id INT NOT NULL,
+    PRIMARY KEY (school_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('lock_passwords', 'password_hash',   "VARCHAR(100) NOT NULL");
+CALL ensure_column('lock_passwords', 'updated_at',      "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+CALL ensure_column('lock_passwords', 'updated_by_id',   "INT NULL");
+CALL ensure_column('lock_passwords', 'updated_by_type', "VARCHAR(20) NULL");
+
 -- school_id = 0 → global default; > 0 → custom mode for that school.
 CREATE TABLE IF NOT EXISTS payment_modes (
     id INT NOT NULL AUTO_INCREMENT,

@@ -2,7 +2,7 @@ import express from "express";
 import { dbPool } from "../server.js";
 import { requireAdmin } from "../server.js";
 import { computeMissingSlots } from "../server.js";
-import { checkLockPassword } from "./lockPassword.js";
+import { verifyLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
 
@@ -19,12 +19,13 @@ router.get("/lock-status", requireAdmin, (req, res) => {
   res.json({ success: true, unlocked: dashboardUnlocked(req) });
 });
 
-router.post("/unlock", requireAdmin, (req, res) => {
-  if (!checkLockPassword(req.body?.password)) {
-    return res.json({ success: false, error: "Incorrect password" });
-  }
-  req.session.dashboardUnlockedAt = Date.now();
-  req.session.save(() => res.json({ success: true }));
+router.post("/unlock", requireAdmin, async (req, res, next) => {
+  try {
+    const pw = await verifyLockPassword(req, req.body?.password);
+    if (!pw.ok) return res.json({ success: false, error: pw.error });
+    req.session.dashboardUnlockedAt = Date.now();
+    req.session.save(() => res.json({ success: true }));
+  } catch (err) { next(err); }
 });
 
 router.post("/lock", requireAdmin, (req, res) => {
@@ -150,8 +151,9 @@ router.post("/unlock-revenue", requireAdmin, async (req, res) => {
   try {
     const { password, from, to, month, branch } = req.body;
 
-    if (!checkLockPassword(password)) {
-      return res.status(403).json({ success: false });
+    const pw = await verifyLockPassword(req, password);
+    if (!pw.ok) {
+      return res.status(403).json({ success: false, error: pw.error });
     }
 
     let whereClause = "WHERE school_id = ?";
