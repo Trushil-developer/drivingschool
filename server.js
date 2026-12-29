@@ -41,6 +41,7 @@ import { sendPushToPerson } from './public/service/pushNotification.service.js';
 import whatsappRoutes from './routes/whatsappRoutes.js';
 import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
+import lockPasswordRoutes from './routes/lockPasswordRoutes.js';
 import { notifyBookingCreated, notifyLessonReminder, runCampaign } from './public/service/whatsapp.service.js';
 
 dotenv.config();
@@ -2541,6 +2542,7 @@ app.use('/api/rewards', rewardsRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/booking-approvals', bookingApprovalRoutes);
 app.use('/api/staff-attendance', staffAttendanceRoutes);
+app.use('/api/lock-password', lockPasswordRoutes);
 
 // ── Driver Trips ──────────────────────────────────────────────────────────────
 

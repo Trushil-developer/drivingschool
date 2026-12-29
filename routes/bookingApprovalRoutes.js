@@ -12,7 +12,7 @@ import {
   dbPool, requireAdmin, computeAttendanceStatus, checkSlotConflicts, logAudit,
 } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
-import { checkLockPassword } from "./lockPassword.js";
+import { verifyLockPassword } from "./lockPassword.js";
 
 const router = express.Router();
 
@@ -192,8 +192,9 @@ router.put("/:id/bill", requireAdmin, async (req, res, next) => {
   if (!canApprove(req)) {
     return res.status(403).json({ success: false, error: 'Only an admin or manager can change a bill number' });
   }
-  if (!checkLockPassword(req.body?.password)) {
-    return res.json({ success: false, locked: true, error: req.body?.password ? 'Incorrect password' : 'Enter the admin password to change the bill number' });
+  const pw = await verifyLockPassword(req, req.body?.password);
+  if (!pw.ok) {
+    return res.json({ success: false, locked: true, error: pw.missing ? 'Enter the admin password to change the bill number' : pw.error });
   }
   const id = Number(req.params.id);
   const billNo = Number(String(req.body?.bill_no ?? '').trim());

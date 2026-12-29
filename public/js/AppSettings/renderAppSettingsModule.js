@@ -142,9 +142,13 @@ window.renderAppSettingsModule = async function (tableWrap) {
                 </div>
             </div>
 
+            <div id="lockPwSection"></div>
+
             <p class="as-hint">More features will appear here as they are added to the app.</p>
         </div>
     `;
+
+    window.renderLockPasswordCard?.(document.getElementById('lockPwSection'));
 
     // Don't wire up events if server is unreachable — toggles are already disabled above
     if (serverError) return;
