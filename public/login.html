@@ -24,6 +24,35 @@
                 <span class="login-badge">Restricted Access</span>
             </div>
 
+            <div class="login-tabs" role="tablist" id="loginTabs">
+                <button type="button" role="tab" class="login-tab" id="tabPassword" aria-selected="true" aria-controls="loginForm">Password</button>
+                <button type="button" role="tab" class="login-tab" id="tabEmail" aria-selected="false" aria-controls="emailForm">Email code</button>
+            </div>
+
+            <form id="emailForm" autocomplete="off" hidden>
+                <div class="field" id="emailStep">
+                    <label for="loginEmail">Your email</label>
+                    <div class="input-wrap">
+                        <svg class="input-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 4-8 5-8-5V6l8 5 8-5v2z"/></svg>
+                        <input type="email" id="loginEmail" placeholder="you@example.com" autocomplete="email" required>
+                    </div>
+                </div>
+                <div class="field" id="codeStep" hidden>
+                    <label for="loginCode">6-digit code</label>
+                    <p class="login-hint" id="codeHint"></p>
+                    <div class="input-wrap">
+                        <svg class="input-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1C9.24 1 7 3.24 7 6v2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2h-2V6c0-2.76-2.24-5-5-5zm0 2c1.65 0 3 1.35 3 3v2H9V6c0-1.65 1.35-3 3-3z"/></svg>
+                        <input type="text" id="loginCode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+                    </div>
+                    <div class="login-links">
+                        <button type="button" class="link-btn" id="changeEmail">Use a different email</button>
+                        <button type="button" class="link-btn" id="resendCode">Send a new code</button>
+                    </div>
+                </div>
+                <button type="submit" class="btn-login" id="emailBtn"><span id="emailBtnText">Send code</span></button>
+                <div id="emailError" class="error-msg" role="alert"></div>
+            </form>
+
             <form id="loginForm" autocomplete="off">
                 <div class="field">
                     <label for="username">Username / Employee ID</label>
@@ -63,6 +92,114 @@
     </div>
 
     <script>
+        // ── Sign-in method tabs ──
+        const tabPassword = document.getElementById('tabPassword');
+        const tabEmail = document.getElementById('tabEmail');
+        const emailForm = document.getElementById('emailForm');
+        function showTab(which) {
+            const email = which === 'email';
+            tabEmail.setAttribute('aria-selected', String(email));
+            tabPassword.setAttribute('aria-selected', String(!email));
+            emailForm.hidden = !email;
+            document.getElementById('loginForm').hidden = email;
+            (email ? document.getElementById('loginEmail') : document.getElementById('username')).focus();
+        }
+        tabPassword.addEventListener('click', () => showTab('password'));
+        tabEmail.addEventListener('click', () => showTab('email'));
+
+        // Once an admin turns password login off, only the email code is offered.
+        fetch('/api/app-config').then(r => r.json()).then(j => {
+            if (j?.config?.website_password_login === false) {
+                document.getElementById('loginTabs').hidden = true;
+                showTab('email');
+            }
+        }).catch(() => {});
+
+        // ── Email code sign-in ──
+        const emailStep = document.getElementById('emailStep');
+        const codeStep = document.getElementById('codeStep');
+        const emailInput = document.getElementById('loginEmail');
+        const codeInput = document.getElementById('loginCode');
+        const emailBtn = document.getElementById('emailBtn');
+        const emailBtnText = document.getElementById('emailBtnText');
+        const emailError = document.getElementById('emailError');
+        let codeSentTo = null;
+
+        async function postJson(url, body) {
+            const res = await fetch(url, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin', body: JSON.stringify(body),
+            });
+            return res.json();
+        }
+
+        async function sendCode() {
+            const email = emailInput.value.trim();
+            if (!email) return;
+            emailError.textContent = '';
+            emailBtn.disabled = true;
+            emailBtnText.textContent = 'Sending…';
+            try {
+                const j = await postJson('/api/auth/email/send', { email, purpose: 'login', client: 'web' });
+                if (!j.success) { emailError.textContent = j.error || 'Could not send the code.'; return; }
+                codeSentTo = email;
+                emailStep.hidden = true;
+                codeStep.hidden = false;
+                codeInput.required = true;
+                emailInput.required = false;
+                document.getElementById('codeHint').textContent = `We sent a code to ${email}. It works for 10 minutes.`;
+                emailBtnText.textContent = 'Sign In';
+                codeInput.value = '';
+                codeInput.focus();
+            } catch (_) {
+                emailError.textContent = 'Connection error. Please try again.';
+            } finally {
+                emailBtn.disabled = false;
+                if (!codeSentTo) emailBtnText.textContent = 'Send code';
+            }
+        }
+
+        async function verifyCode() {
+            emailError.textContent = '';
+            emailBtn.disabled = true;
+            emailBtnText.textContent = 'Signing in…';
+            try {
+                const j = await postJson('/api/auth/email/verify', { email: codeSentTo, code: codeInput.value.trim(), client: 'web' });
+                if (j.success) {
+                    emailBtnText.textContent = j.user?.name ? `Welcome, ${String(j.user.name).split(' ')[0]}…` : 'Redirecting…';
+                    window.location.href = 'admin.html';
+                    return;
+                }
+                emailError.textContent = j.error || 'Could not sign in.';
+                emailBtnText.textContent = 'Sign In';
+            } catch (_) {
+                emailError.textContent = 'Connection error. Please try again.';
+                emailBtnText.textContent = 'Sign In';
+            } finally {
+                emailBtn.disabled = false;
+            }
+        }
+
+        emailForm.addEventListener('submit', e => {
+            e.preventDefault();
+            codeSentTo ? verifyCode() : sendCode();
+        });
+        document.getElementById('changeEmail').addEventListener('click', () => {
+            codeSentTo = null;
+            codeStep.hidden = true;
+            emailStep.hidden = false;
+            codeInput.required = false;
+            emailInput.required = true;
+            emailBtnText.textContent = 'Send code';
+            emailError.textContent = '';
+            emailInput.focus();
+        });
+        document.getElementById('resendCode').addEventListener('click', () => {
+            codeSentTo = null;
+            sendCode();
+        });
+
+        // ── Username + password sign-in ──
         const form = document.getElementById('loginForm');
         const errorDiv = document.getElementById('error');
         const loginBtn = document.getElementById('loginBtn');

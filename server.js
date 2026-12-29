@@ -42,6 +42,9 @@ import whatsappRoutes from './routes/whatsappRoutes.js';
 import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
 import lockPasswordRoutes from './routes/lockPasswordRoutes.js';
+import appAuthRoutes from './routes/appAuthRoutes.js';
+import appUsersRoutes, { passwordLoginOn, PASSWORD_LOGIN_KEY } from './routes/appUsersRoutes.js';
+import { staffEmailError } from './routes/emailIdentity.js';
 import { notifyBookingCreated, notifyLessonReminder, runCampaign } from './public/service/whatsapp.service.js';
 
 dotenv.config();
@@ -450,6 +453,13 @@ app.post('/api/login', async (req, res, next) => {
   const { username, password } = req.body;
   if (!username || !password) return res.json({ success: false, error: 'Username and password required' });
   try {
+    // An admin can turn password login off once everyone has their own email
+    // (App Settings → Website login); then the website uses email codes only.
+    // The mobile app's old logins (/api/driver-login, /api/student-login) are
+    // separate and stay until old app versions are retired.
+    if (!(await passwordLoginOn())) {
+      return res.json({ success: false, error: 'Password login is turned off. Sign in with an email code instead.', code: 'PASSWORD_LOGIN_OFF' });
+    }
     // ── Path 1: full admin account (admins table, bcrypt password) ──
     const [adminRows] = await dbPool.query('SELECT * FROM admins WHERE username = ? AND is_active = 1 LIMIT 1', [username]);
     if (adminRows && adminRows.length > 0) {
@@ -543,7 +553,23 @@ app.post('/api/driver-login', async (req, res, next) => {
 
 // ── Driver Profile ─────────────────────────────────────────────────────────────
 
+// The staff session's adminId points into a different table per role:
+// admins.id for an admin, instructors.id for a manager or instructor. Each
+// profile endpoint must only touch the caller's own table — otherwise an
+// instructor's id would edit the admin who happens to share that number
+// (and, with email sign-in, could take over that admin's login).
+const isAdminRole = req => req.session?.adminRole === 'admin';
+
+// Staff sign in with their email, so a new one must be real and theirs alone.
+async function staffEmailChangeError(table, id, email) {
+  if (email === undefined || !String(email).trim()) return null;
+  const [[cur]] = await dbPool.query(`SELECT email FROM ${table} WHERE id = ?`, [id]);
+  if ((cur?.email || '').trim().toLowerCase() === String(email).trim().toLowerCase()) return null;
+  return staffEmailError(email, { type: table === 'admins' ? 'admin' : 'instructor', id });
+}
+
 app.get('/api/driver/profile', requireAdmin, async (req, res, next) => {
+  if (isAdminRole(req)) return res.status(403).json({ success: false, error: 'Admins use /api/admin/profile' });
   const instructorId = req.session.adminId;
   try {
     const [rows] = await dbPool.query(
@@ -556,47 +582,59 @@ app.get('/api/driver/profile', requireAdmin, async (req, res, next) => {
 });
 
 app.patch('/api/driver/profile', requireAdmin, async (req, res, next) => {
+  if (isAdminRole(req)) return res.status(403).json({ success: false, error: 'Admins use /api/admin/profile' });
   const instructorId = req.session.adminId;
   const { email, mobile_no, address } = req.body;
   const updates = [];
   const params  = [];
-  if (email     !== undefined) { updates.push('email = ?');     params.push(email.trim() || null); }
+  if (email     !== undefined) { updates.push('email = ?');     params.push(email.trim().toLowerCase() || null); }
   if (mobile_no !== undefined) { updates.push('mobile_no = ?'); params.push(mobile_no.trim() || null); }
   if (address   !== undefined) { updates.push('address = ?');   params.push(address.trim() || null); }
   if (updates.length === 0) return res.json({ success: false, error: 'Nothing to update' });
   params.push(instructorId);
   try {
+    const emailErr = await staffEmailChangeError('instructors', instructorId, email);
+    if (emailErr) return res.json({ success: false, error: emailErr });
     await dbPool.query(`UPDATE instructors SET ${updates.join(', ')} WHERE id = ?`, params);
     res.json({ success: true });
   } catch (err) { next(err); }
 });
 
 // ── Admin Profile ──────────────────────────────────────────────────────────────
+// Used by the admin app, which managers use too: a manager's profile is their
+// instructors row, returned in the same shape.
 
 app.get('/api/admin/profile', requireAdmin, async (req, res, next) => {
-  const adminId = req.session.adminId;
+  const role = req.session.adminRole;
+  if (role !== 'admin' && role !== 'manager') return res.status(403).json({ success: false, error: 'Instructors use /api/driver/profile' });
   try {
-    const [[row]] = await dbPool.query(
-      'SELECT id, username, full_name, email, mobile_no, role FROM admins WHERE id = ? LIMIT 1',
-      [adminId]
-    );
+    const [[row]] = role === 'admin'
+      ? await dbPool.query('SELECT id, username, full_name, email, mobile_no, role FROM admins WHERE id = ? LIMIT 1', [req.session.adminId])
+      : await dbPool.query(
+          "SELECT id, employee_no AS username, instructor_name AS full_name, email, mobile_no, 'manager' AS role FROM instructors WHERE id = ? LIMIT 1",
+          [req.session.adminId]);
     if (!row) return res.json({ success: false, error: 'Admin not found' });
     res.json({ success: true, admin: row });
   } catch (err) { next(err); }
 });
 
 app.patch('/api/admin/profile', requireAdmin, async (req, res, next) => {
+  const role = req.session.adminRole;
+  if (role !== 'admin' && role !== 'manager') return res.status(403).json({ success: false, error: 'Instructors use /api/driver/profile' });
+  const table = role === 'admin' ? 'admins' : 'instructors';
   const adminId = req.session.adminId;
   const { full_name, email, mobile_no } = req.body;
   const updates = [];
   const params  = [];
-  if (full_name !== undefined) { updates.push('full_name = ?'); params.push(full_name.trim() || null); }
-  if (email     !== undefined) { updates.push('email = ?');     params.push(email.trim() || null); }
+  if (full_name !== undefined && full_name.trim()) { updates.push(`${table === 'admins' ? 'full_name' : 'instructor_name'} = ?`); params.push(full_name.trim()); }
+  if (email     !== undefined) { updates.push('email = ?');     params.push(email.trim().toLowerCase() || null); }
   if (mobile_no !== undefined) { updates.push('mobile_no = ?'); params.push(mobile_no.trim() || null); }
   if (updates.length === 0) return res.json({ success: false, error: 'Nothing to update' });
   params.push(adminId);
   try {
-    await dbPool.query(`UPDATE admins SET ${updates.join(', ')} WHERE id = ?`, params);
+    const emailErr = await staffEmailChangeError(table, adminId, email);
+    if (emailErr) return res.json({ success: false, error: emailErr });
+    await dbPool.query(`UPDATE ${table} SET ${updates.join(', ')} WHERE id = ?`, params);
     res.json({ success: true });
   } catch (err) { next(err); }
 });
@@ -949,6 +987,8 @@ app.post('/api/exam/logout', (req, res) => {
 
 // ---------- DEV: instant student login by booking_id ----------
 app.post('/api/dev/student-login', async (req, res, next) => {
+  // Logs in as any booking with no password — never on the live server.
+  if (process.env.NODE_ENV === 'production') return res.status(404).json({ success: false, error: 'Not found' });
   try {
     const { booking_id } = req.body;
     let email, name, mobile;
@@ -2543,6 +2583,8 @@ app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/booking-approvals', bookingApprovalRoutes);
 app.use('/api/staff-attendance', staffAttendanceRoutes);
 app.use('/api/lock-password', lockPasswordRoutes);
+app.use('/api/auth', appAuthRoutes);
+app.use('/api/admin', appUsersRoutes);
 
 // ── Driver Trips ──────────────────────────────────────────────────────────────
 
@@ -3035,6 +3077,8 @@ app.patch('/api/admin/app-settings/:key', requireAdmin, async (req, res, next) =
   const { key } = req.params;
   const { value } = req.body;
   if (value === undefined || value === null) return res.json({ success: false, error: 'value required' });
+  // Has its own checks (admin only, nobody gets locked out): PUT /api/admin/website-login.
+  if (key === PASSWORD_LOGIN_KEY) return res.status(403).json({ success: false, error: 'Change this in App Settings → Website login' });
   try {
     await dbPool.query(
       'INSERT INTO app_settings (`key`, value, updated_at) VALUES (?, ?, NOW()) ON DUPLICATE KEY UPDATE value = ?, updated_at = NOW()',

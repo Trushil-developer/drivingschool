@@ -778,6 +778,14 @@ CALL ensure_column('exam_users', 'ip_address',        "VARCHAR(45) NULL");
 CALL ensure_column('exam_users', 'user_agent',        "TEXT NULL");
 CALL ensure_index('exam_users', 'email', "UNIQUE KEY email (email)");
 CALL ensure_index('exam_users', 'idx_exam_users_email', "KEY idx_exam_users_email (email)");
+-- App accounts (email-code sign-in). source: 'student' (email matches a DMDS
+-- booking) or 'app_register' (anyone else); NULL = website theory test only.
+-- A deleted account keeps its exam stats but loses email, name and mobile.
+CALL ensure_column('exam_users', 'source',            "VARCHAR(20) NULL");
+CALL ensure_column('exam_users', 'app_registered_at', "DATETIME NULL");
+CALL ensure_column('exam_users', 'last_login_at',     "DATETIME NULL");
+CALL ensure_column('exam_users', 'deleted_at',        "DATETIME NULL");
+CALL ensure_index('exam_users', 'idx_exam_users_app', "KEY idx_exam_users_app (school_id, app_registered_at)");
 
 CREATE TABLE IF NOT EXISTS exam_attempts (
     id INT NOT NULL AUTO_INCREMENT,
@@ -830,6 +838,8 @@ CALL ensure_column('email_otps', 'ip_address',   "VARCHAR(45) NULL");
 CALL ensure_column('email_otps', 'expires_at',   "DATETIME NOT NULL");
 CALL ensure_column('email_otps', 'verified',     "TINYINT(1) DEFAULT 0");
 CALL ensure_column('email_otps', 'created_at',   "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('email_otps', 'purpose',      "VARCHAR(20) NULL");
+CALL ensure_index('email_otps', 'idx_email_otps_ip', "KEY idx_email_otps_ip (ip_address, created_at)");
 CALL ensure_index('email_otps', 'idx_email', "KEY idx_email (email)");
 CALL ensure_index('email_otps', 'idx_email_created', "KEY idx_email_created (email, created_at)");
 
