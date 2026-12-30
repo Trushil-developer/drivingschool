@@ -1,6 +1,8 @@
 // One sign-in for everyone: email + a 6-digit code sent to that email.
 //
 //   POST /api/auth/email/send    { email, purpose: 'login'|'register', full_name?, client: 'app'|'web' }
+//        register: only for an email the school doesn't know and nobody registered (else ALREADY_REGISTERED)
+//        login:    staff/student emails sign in as that role; registered guests as a guest (else NO_ACCOUNT)
 //   POST /api/auth/email/verify  { email, code, full_name?, client }
 //   GET  /api/auth/me
 //   POST /api/auth/student-booking  { booking_id }   student: switch to another of their bookings
@@ -75,12 +77,18 @@ router.post("/email/send", async (req, res, next) => {
       if (owner.kind !== "admin" && owner.kind !== "manager") {
         return fail(res, "This email isn't an admin or manager account.", { code: "NOT_STAFF" });
       }
-    } else if (owner.kind === "customer") {
-      const account = await activeAccount(email);
-      if (purpose === "login" && !account) {
+    } else {
+      // Staff and students already have an account (the school made it), and
+      // so does anyone who registered before: Register sends them to Login.
+      const account = owner.kind === "customer" ? await activeAccount(email) : null;
+      const exists = owner.kind !== "customer" || !!account;
+      if (purpose === "register" && exists) {
+        return fail(res, "Your account is already created. Please log in.", { code: "ALREADY_REGISTERED" });
+      }
+      if (purpose === "login" && !exists) {
         return fail(res, "No account found for this email. Please register.", { code: "NO_ACCOUNT" });
       }
-      if (purpose === "register" && !account && !cleanName(req.body?.full_name)) {
+      if (purpose === "register" && !cleanName(req.body?.full_name)) {
         return fail(res, "Enter your full name");
       }
     }
