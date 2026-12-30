@@ -985,32 +985,6 @@ app.post('/api/exam/logout', (req, res) => {
   });
 });
 
-// ---------- DEV: instant student login by booking_id ----------
-app.post('/api/dev/student-login', async (req, res, next) => {
-  // Logs in as any booking with no password — never on the live server.
-  if (process.env.NODE_ENV === 'production') return res.status(404).json({ success: false, error: 'Not found' });
-  try {
-    const { booking_id } = req.body;
-    let email, name, mobile;
-    if (booking_id) {
-      const [[booking]] = await dbPool.query('SELECT customer_name, email, mobile_no FROM bookings WHERE id = ? LIMIT 1', [booking_id]);
-      if (!booking) return res.json({ success: false, error: `Booking ${booking_id} not found` });
-      email = booking.email; name = booking.customer_name; mobile = booking.mobile_no;
-    } else {
-      const [[eu]] = await dbPool.query('SELECT id, email, full_name, mobile_no FROM exam_users ORDER BY id ASC LIMIT 1');
-      if (!eu) return res.json({ success: false, error: 'No exam_users found' });
-      email = eu.email; name = eu.full_name || eu.email; mobile = eu.mobile_no;
-    }
-    await dbPool.query('INSERT INTO exam_users (email, full_name, first_verified_at, last_seen_at) VALUES (?, ?, NOW(), NOW()) ON DUPLICATE KEY UPDATE full_name = VALUES(full_name), last_seen_at = NOW()', [email, name || null]);
-    const [[userRow]] = await dbPool.query('SELECT id FROM exam_users WHERE email = ? LIMIT 1', [email]);
-    req.session.examUser = { id: userRow.id, email };
-    await new Promise((resolve, reject) => req.session.save((err) => (err ? reject(err) : resolve(undefined))));
-    const signed = 's:' + cookieSign(req.session.id, process.env.SESSION_SECRET);
-    const sessionToken = `session_cookie=${encodeURIComponent(signed)}`;
-    res.json({ success: true, sessionToken, student: { id: userRow.id, email, full_name: name, mobile_no: mobile } });
-  } catch (err) { next(err); }
-});
-
 // ---------- STUDENT/CUSTOMER LOGIN: booking row ID + mobile number as password ----------
 app.post('/api/student-login', async (req, res, next) => {
   const { student_id, password } = req.body;
