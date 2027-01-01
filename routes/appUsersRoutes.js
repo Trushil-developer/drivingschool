@@ -8,8 +8,10 @@
 //   GET /api/admin/app-users?q=&type=     registered app accounts
 //   GET /api/admin/website-login          is password login still on, and is everyone ready
 //   PUT /api/admin/website-login          { password_login: true|false }   admin only
+//   POST /api/admin/email-reminders       push "add your email" to students with the app
 import express from "express";
 import { dbPool, requireAdmin, logAudit } from "../server.js";
+import { sendPushToPerson } from "../public/service/pushNotification.service.js";
 import { normalizeEmail, emailProblem, staffEmailError } from "./emailIdentity.js";
 
 const router = express.Router();
@@ -70,35 +72,47 @@ async function staffWithProblems(schoolId) {
     .filter(s => s.problem);
 }
 
+// Active students whose booking email can't be used to sign in, with whether
+// their phone can get a push (the app registered a token for the booking).
+async function studentsWithProblems(schoolId) {
+  const [active] = await dbPool.query(
+    `SELECT b.id, b.customer_name, b.mobile_no, b.email, b.branch, b.attendance_status, b.created_at, b.email_reminder_at,
+            EXISTS (SELECT 1 FROM device_push_tokens t WHERE t.person_type = 'student' AND t.person_id = b.id) AS has_app
+     FROM bookings b WHERE b.school_id = ? AND b.attendance_status IN ('Active','Pending','Hold')
+     ORDER BY b.created_at DESC`, [schoolId]);
+  const emails = [...new Set(active.map(b => normalizeEmail(b.email)).filter(Boolean))];
+  const people = new Map();
+  if (emails.length) {
+    const [all] = await dbPool.query(
+      "SELECT LOWER(TRIM(email)) AS email, mobile_no, customer_name FROM bookings WHERE school_id = ? AND LOWER(TRIM(email)) IN (?)",
+      [schoolId, emails]);
+    for (const b of all) (people.get(b.email) || people.set(b.email, new Set()).get(b.email)).add(personKey(b));
+  }
+  const students = active
+    .map(b => {
+      const used_by = people.get(normalizeEmail(b.email))?.size || 0;
+      return {
+        booking_id: b.id, name: b.customer_name, mobile_no: b.mobile_no, email: b.email, branch: b.branch,
+        status: b.attendance_status, used_by, problem: emailProblem(b.email, used_by),
+        has_app: !!b.has_app, reminded_at: b.email_reminder_at,
+      };
+    })
+    .filter(s => s.problem);
+  return { active, students };
+}
+
 router.get("/email-health", requireOffice, async (req, res, next) => {
   try {
     const staff = await staffWithProblems(req.schoolId);
 
-    const [active] = await dbPool.query(
-      `SELECT id, customer_name, mobile_no, email, branch, attendance_status, created_at
-       FROM bookings WHERE school_id = ? AND attendance_status IN ('Active','Pending','Hold')
-       ORDER BY created_at DESC`, [req.schoolId]);
-    const emails = [...new Set(active.map(b => normalizeEmail(b.email)).filter(Boolean))];
-    const people = new Map();
-    if (emails.length) {
-      const [all] = await dbPool.query(
-        "SELECT LOWER(TRIM(email)) AS email, mobile_no, customer_name FROM bookings WHERE school_id = ? AND LOWER(TRIM(email)) IN (?)",
-        [req.schoolId, emails]);
-      for (const b of all) (people.get(b.email) || people.set(b.email, new Set()).get(b.email)).add(personKey(b));
-    }
-    const students = active
-      .map(b => {
-        const used_by = people.get(normalizeEmail(b.email))?.size || 0;
-        return { booking_id: b.id, name: b.customer_name, mobile_no: b.mobile_no, email: b.email, branch: b.branch, status: b.attendance_status, used_by, problem: emailProblem(b.email, used_by) };
-      })
-      .filter(s => s.problem);
+    const { active, students } = await studentsWithProblems(req.schoolId);
 
     res.json({
       success: true,
       staff: staff.map(({ shared_with_bookings, ...s }) => s),
       students,
       can_edit_admins: isAdmin(req),
-      summary: { staff: staff.length, students: students.length, active_students: active.length },
+      summary: { staff: staff.length, students: students.length, active_students: active.length, students_with_app: students.filter(s => s.has_app).length },
     });
   } catch (err) { next(err); }
 });
@@ -173,6 +187,40 @@ router.put("/website-login", requireOffice, async (req, res, next) => {
       [PASSWORD_LOGIN_KEY, on ? "true" : "false"]);
     await logAudit(req, { action: on ? "website_login.password_on" : "website_login.password_off", entityType: "school", entityId: req.schoolId });
     res.json({ success: true, password_login: on });
+  } catch (err) { next(err); }
+});
+
+
+const REMIND_EVERY_DAYS = 7;
+
+router.post("/email-reminders", requireOffice, async (req, res, next) => {
+  try {
+    const { students } = await studentsWithProblems(req.schoolId);
+    const withApp = students.filter(s => s.has_app);
+    const due = withApp.filter(s => !s.reminded_at || Date.now() - new Date(s.reminded_at).getTime() > REMIND_EVERY_DAYS * 86400000);
+    let sent = 0, failed = 0;
+    for (const s of due) {
+      try {
+        const r = await sendPushToPerson("student", s.booking_id, {
+          title: "Add your email",
+          body: "Your email on file isn't correct. Open Profile in the app and add your own email so you can keep signing in.",
+          data: { screen: "UpdateEmail" },
+        });
+        if (r.sent > 0) {
+          sent++;
+          await dbPool.query("UPDATE bookings SET email_reminder_at = NOW() WHERE id = ? AND school_id = ?", [s.booking_id, req.schoolId]);
+        } else failed++;
+      } catch (e) {
+        failed++;
+        console.error("EMAIL REMINDER PUSH ERROR:", e.message);
+      }
+    }
+    await logAudit(req, { action: "students.email_reminder", entityType: "school", entityId: req.schoolId, details: { sent, failed } });
+    res.json({
+      success: true, sent, failed,
+      no_app: students.length - withApp.length,
+      recently_reminded: withApp.length - due.length,
+    });
   } catch (err) { next(err); }
 });
 

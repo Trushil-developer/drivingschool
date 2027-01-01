@@ -475,6 +475,9 @@ CALL ensure_column('bookings', 'birth_date',        "DATE NULL");
 CALL ensure_column('bookings', 'mobile_no',         "VARCHAR(20) NULL");
 CALL ensure_column('bookings', 'whatsapp_no',       "VARCHAR(20) NULL");
 CALL ensure_column('bookings', 'email',             "VARCHAR(100) NULL");
+-- When the office last pushed this student an "add your email" reminder
+-- (App Users → Fix emails); at most one a week.
+CALL ensure_column('bookings', 'email_reminder_at', "DATETIME NULL");
 CALL ensure_column('bookings', 'occupation',        "VARCHAR(100) NULL");
 CALL ensure_column('bookings', 'address',           "VARCHAR(255) NULL");
 CALL ensure_column('bookings', 'pincode',           "VARCHAR(10) NULL");
