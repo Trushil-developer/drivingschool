@@ -7,6 +7,8 @@
 //   GET  /api/auth/me
 //   POST /api/auth/student-booking  { booking_id }   student: switch to another of their bookings
 //   POST /api/auth/delete-account                   customer: delete their own app account
+//   POST /api/auth/change-email/send    { email }         customer: code to the new email
+//   POST /api/auth/change-email/verify  { email, code }   customer: switch to it
 //
 // The server decides the role from the email (see emailIdentity.js), never
 // the client. Registering always makes a normal customer; staff exist only
@@ -17,10 +19,10 @@
 import express from "express";
 import crypto from "crypto";
 import { sign as cookieSign } from "cookie-signature";
-import { dbPool } from "../server.js";
+import { dbPool, logAudit } from "../server.js";
 import { generateOTP } from "../public/utils/otpUtils.js";
 import { sendOtpEmail, sendAppOtpEmail } from "../public/service/sesEmail.service.js";
-import { normalizeEmail, isValidEmail, resolveEmailOwner, BLOCKED_MESSAGES } from "./emailIdentity.js";
+import { normalizeEmail, isValidEmail, isPlaceholderEmail, resolveEmailOwner, BLOCKED_MESSAGES } from "./emailIdentity.js";
 
 const router = express.Router();
 
@@ -290,6 +292,7 @@ router.get("/me", async (req, res, next) => {
         user: { id: row.id, name: row.full_name, email: row.email, mobile_no: row.mobile_no },
         is_student: !!s.examUser.login_booking_id,
         active_booking_id: s.examUser.login_booking_id || null,
+        email_needs_update: await emailNeedsUpdate(s.examUser),
       });
     }
     res.json({ success: true, loggedIn: false });
@@ -328,6 +331,157 @@ router.post("/delete-account", async (req, res, next) => {
       if (err) console.error("DELETE ACCOUNT SESSION ERROR:", err);
       res.json({ success: true });
     });
+  } catch (err) { next(err); }
+});
+
+
+/* ── Customer: change my email ───────────────────────────────────────────── */
+// Many students' bookings carry a fake or shared email, so they can't sign in
+// with a code. From Profile they add their own: a code goes to the new
+// address, and on success both their app account and their bookings switch
+// to it, so email sign-in finds them from then on.
+
+// A student session's own bookings: same name + mobile as the booking they
+// signed in with (the same rule /api/student/bookings uses).
+async function personBookingIds(eu) {
+  if (!eu?.login_booking_id) return [];
+  const [[anchor]] = await dbPool.query(
+    "SELECT customer_name, mobile_no, school_id FROM bookings WHERE id = ? LIMIT 1", [eu.login_booking_id]);
+  if (!anchor) return [];
+  const [rows] = await dbPool.query(
+    "SELECT id FROM bookings WHERE customer_name = ? AND mobile_no = ? AND school_id = ?",
+    [anchor.customer_name, anchor.mobile_no, anchor.school_id]);
+  return [...new Set([eu.login_booking_id, ...rows.map(r => r.id), ...(eu.student_booking_ids || [])])];
+}
+
+// True when this customer can't sign in with their email: it's fake, or (for
+// a student) it doesn't lead back to their own booking.
+async function emailNeedsUpdate(eu) {
+  const email = normalizeEmail(eu?.email);
+  if (isPlaceholderEmail(email)) return true;
+  if (!eu.login_booking_id) return false;
+  const owner = await resolveEmailOwner(email);
+  return owner.kind !== "student" || !owner.bookings.some(b => b.id === eu.login_booking_id);
+}
+
+async function newEmailError(email, eu) {
+  if (!isValidEmail(email)) return "Enter a valid email address";
+  if (isPlaceholderEmail(email)) return "Enter your own real email address";
+  if (email === normalizeEmail(eu.email)) return "This is already your email";
+  const taken = "This email is already used by another account.";
+  const owner = await resolveEmailOwner(email);
+  if (owner.kind !== "customer" && owner.kind !== "student") return taken;
+  if (owner.sharedBookingEmail) return taken;
+  if (owner.kind === "student") {
+    const mine = await personBookingIds(eu);
+    if (!owner.bookings.every(b => mine.includes(b.id))) return taken;
+  }
+  const account = await activeAccount(email);
+  // A website-only theory-test record (never used the app) isn't someone's
+  // app account: it's retired on verify so this customer can take the email.
+  if (account && account.id !== eu.id && !(await isWebOnlyRecord(account.id))) return taken;
+  return null;
+}
+
+async function isWebOnlyRecord(id) {
+  const [[r]] = await dbPool.query("SELECT app_registered_at, source FROM exam_users WHERE id = ?", [id]);
+  return !!r && !r.app_registered_at && !r.source;
+}
+
+function requireCustomer(req, res) {
+  if (req.session?.adminLoggedIn) { fail(res, "Staff emails are changed by your admin.", {}, 403); return null; }
+  const eu = req.session?.examUser;
+  if (!eu) { fail(res, "Not logged in", {}, 401); return null; }
+  return eu;
+}
+
+router.post("/change-email/send", async (req, res, next) => {
+  try {
+    const eu = requireCustomer(req, res);
+    if (!eu) return;
+    const email = normalizeEmail(req.body?.email);
+    const err = await newEmailError(email, eu);
+    if (err) return fail(res, err);
+
+    const [[byEmail]] = await dbPool.query(
+      `SELECT COUNT(*) AS cnt, TIMESTAMPDIFF(SECOND, MAX(created_at), NOW()) AS secs_since
+       FROM email_otps WHERE email = ? AND created_at > NOW() - INTERVAL 1 HOUR`, [email]);
+    if (byEmail.cnt >= MAX_SENDS_PER_HOUR) return fail(res, "Too many codes sent to this email. Try again in an hour.", { code: "RATE_LIMIT" }, 429);
+    if (byEmail.secs_since !== null && byEmail.secs_since < RESEND_AFTER_SECONDS) {
+      const wait = RESEND_AFTER_SECONDS - byEmail.secs_since;
+      return fail(res, `Wait ${wait} seconds before asking for a new code.`, { code: "RATE_LIMIT", retry_after: wait }, 429);
+    }
+    const [[byIp]] = await dbPool.query(
+      "SELECT COUNT(*) AS cnt FROM email_otps WHERE ip_address = ? AND created_at > NOW() - INTERVAL 1 HOUR", [req.ip]);
+    if (byIp.cnt >= MAX_SENDS_PER_IP_HOUR) return fail(res, "Too many codes requested. Try again later.", { code: "RATE_LIMIT" }, 429);
+
+    const code = generateOTP(6);
+    await dbPool.query("UPDATE email_otps SET expires_at = NOW() WHERE email = ? AND verified = 0 AND expires_at > NOW()", [email]);
+    await dbPool.query(
+      `INSERT INTO email_otps (email, otp, purpose, expires_at, attempts, resend_count, last_sent_at, ip_address, school_id)
+       VALUES (?, ?, 'app_change_email', NOW() + INTERVAL ${CODE_MINUTES} MINUTE, 0, 0, NOW(), ?, ?)`,
+      [email, code, req.ip, eu.school_id || 1]);
+    if (process.env.NODE_ENV !== "production" && process.env.AUTH_DEV_LOG_CODES === "1") {
+      console.log(`[auth] dev code for ${email}: ${code}`);
+    } else {
+      try {
+        await sendAppOtpEmail(email, code);
+      } catch (e) {
+        console.error("CHANGE EMAIL SEND ERROR:", e);
+        await dbPool.query("DELETE FROM email_otps WHERE email = ? AND otp = ? AND verified = 0", [email, code]);
+        return fail(res, "We couldn't send the email right now. Please try again in a minute.", { code: "SEND_FAILED" }, 503);
+      }
+    }
+    res.json({ success: true, expires_in: CODE_MINUTES * 60, resend_after: RESEND_AFTER_SECONDS });
+  } catch (err) { next(err); }
+});
+
+router.post("/change-email/verify", async (req, res, next) => {
+  try {
+    const eu = requireCustomer(req, res);
+    if (!eu) return;
+    const email = normalizeEmail(req.body?.email);
+    if (!/^\d{6}$/.test(String(req.body?.code ?? "").trim())) return fail(res, "Enter the 6-digit code from the email", { code: "WRONG_CODE" });
+    const err = await newEmailError(email, eu);
+    if (err) return fail(res, err);
+    const check = await checkCode(email, req.body.code);
+    if (!check.ok) return fail(res, check.error, { code: check.code });
+
+    const from = eu.email;
+    const schoolId = eu.school_id || 1;
+    const bookingIds = await personBookingIds(eu);
+    // Old booking-ID logins with a fake or shared booking email all share one
+    // exam_users row (keyed by that email). Never rename the shared row — it
+    // would move everyone on it; give this person their own row instead.
+    const ownRow = !(await emailNeedsUpdate(eu));
+    const other = await activeAccount(email);
+    if (other && other.id !== eu.id) {
+      await dbPool.query(
+        "UPDATE exam_users SET email = CONCAT('merged-', id, '-', UNIX_TIMESTAMP(), '@deleted.local'), deleted_at = NOW() WHERE id = ?",
+        [other.id]);
+    }
+    if (ownRow) {
+      await dbPool.query("UPDATE exam_users SET email = ?, last_seen_at = NOW() WHERE id = ? AND deleted_at IS NULL", [email, eu.id]);
+    } else {
+      const [[b]] = bookingIds.length
+        ? await dbPool.query("SELECT customer_name, mobile_no FROM bookings WHERE id = ?", [eu.login_booking_id])
+        : [[null]];
+      const [ins] = await dbPool.query(
+        `INSERT INTO exam_users (email, full_name, mobile_no, school_id, source, app_registered_at, first_verified_at, last_seen_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, NOW(), NOW(), NOW(), NOW())`,
+        [email, b?.customer_name || eu.full_name || null, b?.mobile_no || null, schoolId, bookingIds.length ? "student" : "app_register"]);
+      eu.id = ins.insertId;
+      if (b?.customer_name) eu.full_name = b.customer_name;
+    }
+    if (bookingIds.length) {
+      await dbPool.query("UPDATE bookings SET email = ? WHERE id IN (?) AND school_id = ?", [email, bookingIds, schoolId]);
+      eu.student_booking_ids = bookingIds;
+    }
+    eu.email = email;
+    req.schoolId = schoolId;
+    await logAudit(req, { action: "customer.email_change", entityType: "exam_user", entityId: eu.id, details: { from, to: email, bookings: bookingIds } });
+    await saveSession(req);
+    res.json({ success: true, email });
   } catch (err) { next(err); }
 });
 

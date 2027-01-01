@@ -73,10 +73,16 @@ window.renderAppUsersModule = async function (tableWrap) {
             </table></div>` : '<div class="tl-empty">✓ Every staff member has their own email.</div>'}
 
             <h3 class="au-h3">Active students</h3>
-            <p class="au-note">Until their email is fixed, these students can still sign in to the app, but as a normal user — they won't see their classes. Open the booking and edit the email.</p>
+            <p class="au-note">Until their email is fixed they can't sign in to the new app with an email code. Open the booking and edit the email, or ask the student to add it themselves in the app (Profile → Change email).</p>
+            ${summary.students_with_app ? `
+            <div class="au-remind">
+                <button type="button" id="auRemindBtn">Send "add your email" notification</button>
+                <span>to ${summary.students_with_app} ${summary.students_with_app === 1 ? 'student who has' : 'students who have'} the app with notifications on. At most once a week per student.</span>
+                <span class="au-msg" id="auRemindMsg" role="status"></span>
+            </div>` : ''}
             ${students.length ? `
             <div class="tl-table-wrap"><table class="tl-table">
-                <thead><tr><th>Booking</th><th>Student</th><th>Mobile</th><th>Branch</th><th>Status</th><th>Current email</th><th>Problem</th></tr></thead>
+                <thead><tr><th>Booking</th><th>Student</th><th>Mobile</th><th>Branch</th><th>Status</th><th>Current email</th><th>Problem</th><th>App</th></tr></thead>
                 <tbody>${students.map(s => `<tr>
                     <td><a href="details.html?id=${encodeURIComponent(s.booking_id)}">#${esc(s.booking_id)}</a></td>
                     <td class="tl-name">${esc(s.name)}</td>
@@ -85,8 +91,31 @@ window.renderAppUsersModule = async function (tableWrap) {
                     <td>${esc(s.status)}</td>
                     <td>${esc(s.email || '—')}</td>
                     <td><span class="au-badge">${esc(problemText(s))}</span></td>
+                    <td>${s.has_app ? `Yes${s.reminded_at ? `<br><span class="au-muted">reminded ${esc(fmtDT(s.reminded_at))}</span>` : ''}` : '<span class="au-muted">No</span>'}</td>
                 </tr>`).join('')}</tbody>
             </table></div>` : '<div class="tl-empty">✓ Every active student has their own email.</div>'}`;
+
+        document.getElementById('auRemindBtn')?.addEventListener('click', async e => {
+            const btn = e.currentTarget;
+            const msg = document.getElementById('auRemindMsg');
+            if (!confirm('Send an "add your email" notification to these students now?')) return;
+            btn.disabled = true;
+            msg.textContent = '';
+            try {
+                const r = await window.api('/api/admin/email-reminders', { method: 'POST' });
+                if (!r?.success) throw new Error(r?.error || 'Could not send');
+                const parts = [`Sent to ${r.sent}`];
+                if (r.recently_reminded) parts.push(`${r.recently_reminded} reminded in the last week (skipped)`);
+                if (r.failed) parts.push(`${r.failed} couldn't be reached`);
+                msg.style.color = '#16a34a';
+                msg.textContent = parts.join(' · ');
+            } catch (err) {
+                msg.style.color = '#dc2626';
+                msg.textContent = err.message;
+            } finally {
+                btn.disabled = false;
+            }
+        });
 
         body.querySelectorAll('.au-email-form').forEach(form => form.addEventListener('submit', async e => {
             e.preventDefault();
