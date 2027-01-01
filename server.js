@@ -41,6 +41,7 @@ import { sendPushToPerson } from './public/service/pushNotification.service.js';
 import whatsappRoutes from './routes/whatsappRoutes.js';
 import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
+import { runAbsenceReminders } from './routes/absenceReminder.js';
 import lockPasswordRoutes from './routes/lockPasswordRoutes.js';
 import appAuthRoutes from './routes/appAuthRoutes.js';
 import appUsersRoutes, { passwordLoginOn, PASSWORD_LOGIN_KEY } from './routes/appUsersRoutes.js';
@@ -711,6 +712,30 @@ app.get('/api/student/bookings', requireExamUser, async (req, res, next) => {
 });
 
 // ── Student Sessions (individual attended classes) ─────────────────────────────
+// Finds the driver_trips row behind one attendance/schedule_slots session.
+// There's no stored FK from attendance to driver_trips, so the link is
+// reconstructed the same way PATCH /api/admin/trip-logs/:id/approve does: an
+// ad-hoc (schedule_slots) session links directly via schedule_slot_id; a
+// regular booking session links by booking_id + calendar day (ignoring trips
+// that belong to an ad-hoc slot), picking whichever trip's start time-of-day
+// is closest to the session's slot time.
+function findTripForSession(s, trips) {
+  if (s.source === 'ad_hoc') {
+    return trips.find(t => t.schedule_slot_id === s.id) ?? null;
+  }
+  const day = typeof s.date === 'string' ? s.date.slice(0, 10) : ymd(new Date(s.date));
+  const sameDay = trips.filter(
+    t => t.booking_id === s.booking_id && !t.schedule_slot_id && ymd(new Date(t.started_at)) === day
+  );
+  if (!sameDay.length) return null;
+  const [slotH, slotM] = String(s.time || '0:0').split(':').map(Number);
+  const slotMins = slotH * 60 + slotM;
+  const mins = d => d.getHours() * 60 + d.getMinutes();
+  return sameDay.reduce((best, t) =>
+    Math.abs(mins(new Date(t.started_at)) - slotMins) < Math.abs(mins(new Date(best.started_at)) - slotMins) ? t : best
+  );
+}
+
 app.get('/api/student/sessions', requireExamUser, async (req, res, next) => {
   const { login_booking_id } = req.session.examUser;
   try {
@@ -730,14 +755,19 @@ app.get('/api/student/sessions', requireExamUser, async (req, res, next) => {
     const [rows] = await dbPool.query(
       `SELECT a.id, a.booking_id, a.date, a.time COLLATE utf8mb4_unicode_ci AS time, a.present, a.change_source,
               'regular' AS source,
-              b.branch, b.instructor_name, b.car_name, b.training_days, b.starting_from
+              b.branch, b.instructor_name COLLATE utf8mb4_unicode_ci AS instructor_name,
+              b.car_name COLLATE utf8mb4_unicode_ci AS car_name, b.training_days, b.starting_from
        FROM attendance a
        JOIN bookings b ON b.id = a.booking_id
        WHERE b.customer_name = ? AND b.mobile_no = ? AND b.school_id = ?
        UNION ALL
        SELECT ss.id, ss.booking_id, ss.date, ss.time COLLATE utf8mb4_unicode_ci AS time, ss.present, NULL AS change_source,
               'ad_hoc' AS source,
-              b.branch, b.instructor_name, b.car_name, b.training_days, b.starting_from
+              b.branch,
+              -- an added/replacement slot can have its own instructor and car
+              COALESCE(NULLIF(ss.instructor_name, ''), b.instructor_name) COLLATE utf8mb4_unicode_ci AS instructor_name,
+              COALESCE(NULLIF(ss.car_name, ''), b.car_name) COLLATE utf8mb4_unicode_ci AS car_name,
+              b.training_days, b.starting_from
        FROM schedule_slots ss
        JOIN bookings b ON b.id = ss.booking_id
        WHERE b.customer_name = ? AND b.mobile_no = ? AND b.school_id = ? AND ss.date <= CURDATE()
@@ -759,7 +789,7 @@ app.get('/api/student/sessions', requireExamUser, async (req, res, next) => {
     if (bookingIds.length) {
       [trips] = await dbPool.query(
         `SELECT booking_id, schedule_slot_id, started_at, ended_at, duration_mins,
-                start_odometer, end_odometer, approval_status
+                start_odometer, end_odometer, approval_status, car_name, instructor_name
          FROM driver_trips
          WHERE booking_id IN (?) AND status = 'completed' AND school_id = ?`,
         [bookingIds, req.schoolId]
@@ -769,26 +799,15 @@ app.get('/api/student/sessions', requireExamUser, async (req, res, next) => {
     const sessions = rows.map(s => {
       if (!s.present) return { ...s, trip: null };
 
-      let trip = null;
-      if (s.source === 'ad_hoc') {
-        trip = trips.find(t => t.schedule_slot_id === s.id) ?? null;
-      } else {
-        const sameDay = trips.filter(
-          t => t.booking_id === s.booking_id && ymd(new Date(t.started_at)) === ymd(new Date(s.date))
-        );
-        if (sameDay.length) {
-          const [slotH, slotM] = s.time.split(':').map(Number);
-          const slotMins = slotH * 60 + slotM;
-          trip = sameDay.reduce((best, t) => {
-            const mins = d => d.getHours() * 60 + d.getMinutes();
-            return Math.abs(mins(new Date(t.started_at)) - slotMins) < Math.abs(mins(new Date(best.started_at)) - slotMins)
-              ? t : best;
-          });
-        }
-      }
+      const trip = findTripForSession(s, trips);
 
       return {
         ...s,
+        // The trip records the car and instructor actually used for this lesson
+        // (the driver can switch cars at trip start), so show those rather than
+        // the booking's usual car/instructor.
+        car_name: trip?.car_name || s.car_name,
+        instructor_name: trip?.instructor_name || s.instructor_name,
         trip: trip ? {
           started_at: trip.started_at,
           ended_at: trip.ended_at,
@@ -1780,23 +1799,62 @@ app.get('/api/attendance-all', requireAdmin, async (req, res, next) => {
 app.get('/api/attendance/:booking_id', requireAdmin, async (req, res, next) => {
   const booking_id = req.params.booking_id;
   try {
-    const [[booking]] = await dbPool.query(`SELECT id FROM bookings WHERE id = ? AND school_id = ?`, [booking_id, req.schoolId]);
+    const [[booking]] = await dbPool.query(
+      `SELECT id, car_name, instructor_name FROM bookings WHERE id = ? AND school_id = ?`,
+      [booking_id, req.schoolId]
+    );
     if (!booking) return res.status(404).json({ success: false, error: 'Booking not found' });
 
     const [rows] = await dbPool.query(
-      `SELECT id, DATE_FORMAT(date, '%Y-%m-%d') AS date, CONVERT(time USING utf8mb4) AS time, present,
+      `SELECT id, booking_id, DATE_FORMAT(date, '%Y-%m-%d') AS date, CONVERT(time USING utf8mb4) AS time, present,
               DATE_FORMAT(marked_at, '%Y-%m-%d %H:%i') AS marked_at,
-              'regular' AS source
+              'regular' AS source, CONVERT(change_source USING utf8mb4) AS change_source,
+              CONVERT(marked_by_type USING utf8mb4) AS marked_by_type,
+              NULL AS slot_car_name, NULL AS slot_instructor_name
        FROM attendance WHERE booking_id=?
        UNION ALL
-       SELECT id, DATE_FORMAT(date, '%Y-%m-%d') AS date, CONVERT(time USING utf8mb4) AS time, present,
+       SELECT id, booking_id, DATE_FORMAT(date, '%Y-%m-%d') AS date, CONVERT(time USING utf8mb4) AS time, present,
               NULL AS marked_at,
-              'ad_hoc' AS source
+              'ad_hoc' AS source, NULL AS change_source, NULL AS marked_by_type,
+              CONVERT(car_name USING utf8mb4) AS slot_car_name,
+              CONVERT(instructor_name USING utf8mb4) AS slot_instructor_name
        FROM schedule_slots WHERE booking_id=?
        ORDER BY date DESC, time ASC`,
       [booking_id, booking_id]
     );
-    res.json({ success: true, records: rows });
+
+    // The trip log behind each present day (see findTripForSession), so the
+    // history and its printed report show the car actually used, the real
+    // start/end time, duration and odometer readings — same as Trip Logs.
+    const [trips] = await dbPool.query(
+      `SELECT id, booking_id, schedule_slot_id, instructor_name, car_name, started_at,
+              DATE_FORMAT(started_at, '%H:%i') AS start_hm, DATE_FORMAT(ended_at, '%H:%i') AS end_hm,
+              duration_mins, start_odometer, end_odometer, approval_status
+       FROM driver_trips
+       WHERE booking_id = ? AND status = 'completed' AND school_id = ?`,
+      [booking_id, req.schoolId]
+    );
+
+    const records = rows.map(({ slot_car_name, slot_instructor_name, ...r }) => {
+      const trip = r.present == 1 ? findTripForSession(r, trips) : null;
+      return {
+        ...r,
+        car_name: trip?.car_name || slot_car_name || booking.car_name,
+        instructor_name: trip?.instructor_name || slot_instructor_name || booking.instructor_name,
+        trip: trip ? {
+          id: trip.id,
+          start_time: trip.start_hm,
+          end_time: trip.end_hm,
+          duration_mins: trip.duration_mins,
+          start_odometer: trip.start_odometer,
+          end_odometer: trip.end_odometer,
+          km: trip.start_odometer != null && trip.end_odometer != null && trip.end_odometer >= trip.start_odometer
+            ? trip.end_odometer - trip.start_odometer : null,
+          approval_status: trip.approval_status,
+        } : null,
+      };
+    });
+    res.json({ success: true, records });
   } catch (err) {
     console.error('ATTENDANCE GET ERROR:', err);
     next(err);
@@ -2427,6 +2485,17 @@ cron.schedule('*/10 * * * 1-6', async () => {
     }
   } catch (err) {
     console.error('[CRON] Pre-lesson reminder job failed:', err.message);
+  }
+}, { timezone: "Asia/Kolkata" });
+
+// Students who stopped coming — on the 4th class day in a row without a lesson,
+// one notification + email that the course is only valid for 28 days. Runs in
+// the evening so that day's attendance is mostly marked by then.
+cron.schedule('0 20 * * 1-6', async () => {
+  try {
+    await runAbsenceReminders();
+  } catch (err) {
+    console.error('[CRON] Absence reminder job failed:', err.message);
   }
 }, { timezone: "Asia/Kolkata" });
 

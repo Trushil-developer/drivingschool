@@ -318,7 +318,7 @@
     border-radius: 16px;
     box-shadow: 0 24px 48px rgba(0,0,0,0.18);
     width: 100%;
-    max-width: 620px;
+    max-width: 1100px;
     max-height: 88vh;
     display: flex;
     flex-direction: column;
@@ -434,6 +434,8 @@
     background: #d1fae5;
     color: #065f46;
 }
+
+.ah-badge--cancelled { background: #fef3c7; color: #92400e; }
 
 .ah-badge--absent {
     background: #fee2e2;
@@ -807,3 +809,23 @@
     .sp-actions { justify-content: stretch; }
     .sp-btn { flex: 1; text-align: center; }
 }
+
+/* Attendance History: header actions + trip details */
+.ah-header-actions { display: flex; align-items: center; gap: 10px; }
+.ah-print-btn {
+    background: #2563eb; color: #fff; border: none; border-radius: 8px;
+    padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.ah-print-btn:hover { background: #1d4ed8; }
+.ah-print-btn:disabled { background: #94a3b8; cursor: default; }
+.ah-trip-cell { font-size: 12px; line-height: 1.45; min-width: 190px; }
+.ah-trip-sub { color: #64748b; }
+.ah-trip-none { color: #94a3b8; font-style: italic; }
+.ah-trip-status {
+    display: inline-block; margin-top: 2px; padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600;
+}
+.ah-trip-status--approved { background: #d1fae5; color: #065f46; }
+.ah-trip-status--pending  { background: #fef3c7; color: #92400e; }
+.ah-trip-status--rejected { background: #fee2e2; color: #991b1b; }
+.ah-body { overflow-x: auto; }

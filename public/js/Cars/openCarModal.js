@@ -317,3 +317,192 @@ window.openCarEditModal = function (id, data, tabRenderers, currentTab) {
         }
     };
 };
+
+
+// ========================
+// CAR MAINTENANCE MODAL
+// ========================
+// Turning maintenance on asks whether to cancel the car's classes. If yes, the
+// admin picks a From and To date + time, sees exactly which classes fall in
+// that window, and confirms; those classes are cancelled and the students and
+// instructors are notified (routes/carMaintenance.js).
+window.openCarMaintenanceModal = function (car, tabRenderers, currentTab) {
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const pad = n => String(n).padStart(2, '0');
+    const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const hm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const dmy = s => s.split('-').reverse().join('/');
+    const t12 = t => { const [h, m] = t.split(':').map(Number); return `${h % 12 || 12}:${pad(m)} ${h < 12 ? 'AM' : 'PM'}`; };
+    const carName = esc(car.car_name);
+    const refresh = () => tabRenderers?.[currentTab]?.();
+
+    async function patch(body) {
+        const r = await window.api(`/api/cars/${car.id}/maintenance`, {
+            method: "PATCH",
+            body: JSON.stringify(body),
+            headers: { "Content-Type": "application/json" }
+        });
+        if (!r.success) throw new Error(r.error || "Failed to update maintenance");
+        return r;
+    }
+
+    // Step 1: cancel classes and inform customers — yes / no
+    function askCancel() {
+        window.Modal.setContent(`
+            <h2>Maintenance — ${carName}</h2>
+            <div class="modal-content-form car-modal">
+                <p style="font-size:16px; margin-top:0;">
+                    Do you want to <strong>cancel this car's scheduled classes</strong> and inform the customers?
+                </p>
+                <p style="color:#6b7280; font-size:13px; margin:0 0 12px;">
+                    Yes: you'll pick the From and To date and time, and see the classes before anything is cancelled.<br>
+                    No: the car is only marked as in maintenance. No classes are changed.
+                </p>
+                <div style="display:flex; gap:10px;">
+                    <button id="maintYes" class="btn primary">Yes, cancel classes</button>
+                    <button id="maintNo" class="btn">No, just mark maintenance</button>
+                </div>
+            </div>
+        `);
+        window.Modal.show();
+        document.getElementById("maintYes").onclick = () => pickWindow();
+        document.getElementById("maintNo").onclick = async () => {
+            try {
+                await patch({ maintenance: true, cancel_classes: false });
+                window.Modal.hide();
+                refresh();
+            } catch (err) { alert("Error: " + err.message); }
+        };
+    }
+
+    // Step 2: From / To date and time
+    function pickWindow(prev) {
+        const now = new Date();
+        now.setMinutes(Math.floor(now.getMinutes() / 15) * 15, 0, 0);
+        const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        const v = prev || { fromDate: ymd(now), fromTime: hm(now), toDate: ymd(tomorrow), toTime: hm(tomorrow) };
+        window.Modal.setContent(`
+            <h2>Maintenance — ${carName}</h2>
+            <div class="modal-content-form car-modal">
+                <p style="margin-top:0;">Classes of this car between these times will be cancelled.</p>
+                <label>From</label>
+                <div style="display:flex; gap:8px;">
+                    <input id="maintFromDate" type="date" value="${v.fromDate}" style="flex:1;">
+                    <input id="maintFromTime" type="time" value="${v.fromTime}" style="flex:1;">
+                </div>
+                <label>To</label>
+                <div style="display:flex; gap:8px;">
+                    <input id="maintToDate" type="date" value="${v.toDate}" style="flex:1;">
+                    <input id="maintToTime" type="time" value="${v.toTime}" style="flex:1;">
+                </div>
+                <p id="maintWindowText" style="color:#6b7280; font-size:13px; margin:8px 0 0;"></p>
+                <div style="display:flex; gap:10px; margin-top:12px;">
+                    <button id="maintBack" class="btn">Back</button>
+                    <button id="maintCheck" class="btn primary">Show classes</button>
+                </div>
+            </div>
+        `);
+        const read = () => ({
+            fromDate: document.getElementById("maintFromDate").value,
+            fromTime: document.getElementById("maintFromTime").value,
+            toDate: document.getElementById("maintToDate").value,
+            toTime: document.getElementById("maintToTime").value,
+        });
+        const describe = () => {
+            const w = read();
+            document.getElementById("maintWindowText").textContent = (w.fromDate && w.fromTime && w.toDate && w.toTime)
+                ? `${t12(w.fromTime)} ${dmy(w.fromDate)}  →  ${t12(w.toTime)} ${dmy(w.toDate)}`
+                : '';
+        };
+        ["maintFromDate", "maintFromTime", "maintToDate", "maintToTime"].forEach(id =>
+            document.getElementById(id).addEventListener("input", describe));
+        describe();
+        document.getElementById("maintBack").onclick = () => askCancel();
+        document.getElementById("maintCheck").onclick = async () => {
+            const w = read();
+            if (!w.fromDate || !w.fromTime || !w.toDate || !w.toTime) return alert("Pick both dates and both times.");
+            const from = `${w.fromDate}T${w.fromTime}`;
+            const until = `${w.toDate}T${w.toTime}`;
+            if (until <= from) return alert("The To date and time must be after the From date and time.");
+            try {
+                const r = await window.api(`/api/cars/${car.id}/maintenance/preview`, {
+                    method: "POST",
+                    body: JSON.stringify({ from, until }),
+                    headers: { "Content-Type": "application/json" }
+                });
+                if (!r.success) throw new Error(r.error || "Failed to load classes");
+                confirmCancel(w, from, until, r.classes || []);
+            } catch (err) { alert("Error: " + err.message); }
+        };
+    }
+
+    // Step 3: show the classes that will be cancelled, then confirm
+    function confirmCancel(w, from, until, classes) {
+        const windowText = `${t12(w.fromTime)} ${dmy(w.fromDate)} → ${t12(w.toTime)} ${dmy(w.toDate)}`;
+        const students = new Set(classes.map(c => c.customer_name)).size;
+        const rows = classes.map(c => `
+            <tr>
+                <td>${dmy(c.date)}</td><td>${t12(c.time)}</td>
+                <td>${esc(c.customer_name)}</td><td>${esc(c.instructor_name || '-')}</td>
+            </tr>`).join('');
+        window.Modal.setContent(`
+            <h2>Maintenance — ${carName}</h2>
+            <div class="modal-content-form car-modal">
+                <p style="margin-top:0;"><strong>${windowText}</strong></p>
+                ${classes.length ? `
+                    <p>${classes.length} class${classes.length === 1 ? '' : 'es'} (${students} customer${students === 1 ? '' : 's'}) will be cancelled.
+                       Each customer gets an app notification, an email and a WhatsApp message (if set up), and each instructor gets an app notification.</p>
+                    <div style="max-height:280px; overflow:auto; border:1px solid #e5e7eb; border-radius:6px;">
+                        <table class="cars-table" style="margin:0;">
+                            <thead><tr><th>Date</th><th>Time</th><th>Customer</th><th>Instructor</th></tr></thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+                ` : `<p>This car has no classes in this window. Maintenance will just be switched on until ${windowText.split('→')[1].trim()}.</p>`}
+                <div style="display:flex; gap:10px; margin-top:12px;">
+                    <button id="maintBack2" class="btn">Back</button>
+                    <button id="maintConfirm" class="btn primary">${classes.length ? `Cancel ${classes.length} class${classes.length === 1 ? '' : 'es'} &amp; notify` : 'Turn on maintenance'}</button>
+                </div>
+            </div>
+        `);
+        document.getElementById("maintBack2").onclick = () => pickWindow(w);
+        const btn = document.getElementById("maintConfirm");
+        btn.onclick = async () => {
+            btn.disabled = true;
+            btn.textContent = "Working…";
+            try {
+                const r = await patch({ maintenance: true, cancel_classes: true, from, until });
+                const n = r.notified || {};
+                alert(r.cancelled
+                    ? `${r.cancelled} class${r.cancelled === 1 ? '' : 'es'} cancelled.\n` +
+                      `Customers: ${n.students || 0} · app notification: ${n.pushed || 0} · email: ${n.emailed || 0} · WhatsApp: ${n.whatsapp || 0}\n` +
+                      `Instructors notified: ${n.instructors || 0}`
+                    : `${car.car_name} is now in maintenance. No classes needed cancelling.`);
+                window.Modal.hide();
+                refresh();
+            } catch (err) {
+                alert("Error: " + err.message);
+                btn.disabled = false;
+                btn.textContent = "Try again";
+            }
+        };
+    }
+
+    return async function () {
+        try {
+            if (!window.Modal) throw new Error("Modal not initialized");
+            if (!window.Modal.el) window.Modal.init();
+
+            if (car.maintenance) {
+                if (!confirm(`End maintenance for ${car.car_name}?\n\nClasses that were already cancelled stay cancelled.`)) return;
+                await patch({ maintenance: false });
+                refresh();
+                return;
+            }
+            askCancel();
+        } catch (err) {
+            console.error(err);
+            alert("Error: " + err.message);
+        }
+    };
+};

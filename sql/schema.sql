@@ -280,6 +280,12 @@ CALL ensure_column('cars', 'puc_expiry_date',       "DATE NULL");
 CALL ensure_column('cars', 'price_15_days',         "DECIMAL(10,2) NOT NULL DEFAULT 0.00");
 CALL ensure_column('cars', 'price_21_days',         "DECIMAL(10,2) NOT NULL DEFAULT 0.00");
 CALL ensure_column('cars', 'inactive',              "TINYINT(1) NOT NULL DEFAULT 0");
+-- Maintenance: set from the Cars tab. When the admin chose to cancel classes,
+-- maintenance_until is the end of that window and the flag clears itself
+-- after it (GET /api/cars); otherwise it stays on until switched off.
+CALL ensure_column('cars', 'maintenance',           "TINYINT(1) NOT NULL DEFAULT 0");
+CALL ensure_column('cars', 'maintenance_from',      "DATETIME NULL");
+CALL ensure_column('cars', 'maintenance_until',     "DATETIME NULL");
 CALL ensure_column('cars', 'created_by_id',         "INT NULL");
 CALL ensure_column('cars', 'created_by_type',       "VARCHAR(20) NULL");
 CALL ensure_column('cars', 'updated_by_id',         "INT NULL");
@@ -553,7 +559,9 @@ CALL ensure_index('bookings', 'idx_bookings_school_created', "KEY idx_bookings_s
 -- One row per booking per lesson slot.
 --   time            'HH:MM' slot key ('' on legacy rows)
 --   change_source   'manual', or set by an approved student cancel/replacement
---                   so the instructor app shows "Cancelled"/"Rescheduled"
+--                   so the instructor app shows "Cancelled"/"Rescheduled";
+--                   'car_maintenance' = cancelled because the car went into
+--                   maintenance (routes/carMaintenance.js)
 CREATE TABLE IF NOT EXISTS attendance (
     id INT NOT NULL AUTO_INCREMENT,
     PRIMARY KEY (id)
@@ -570,7 +578,7 @@ CALL ensure_column('attendance', 'approval_status',   "ENUM('pending','approved'
 CALL ensure_column('attendance', 'approved_by_id',    "INT NULL");
 CALL ensure_column('attendance', 'approved_by_type',  "VARCHAR(20) NULL");
 CALL ensure_column('attendance', 'approved_at',       "DATETIME NULL");
-CALL ensure_column('attendance', 'change_source',     "ENUM('manual','student_cancel','student_replacement') NOT NULL DEFAULT 'manual'");
+CALL ensure_column('attendance', 'change_source',     "ENUM('manual','student_cancel','student_replacement','car_maintenance') NOT NULL DEFAULT 'manual'");
 CALL ensure_column('attendance', 'change_request_id', "INT NULL");
 CALL ensure_index('attendance', 'unique_record', "UNIQUE KEY unique_record (booking_id, date, time)");
 CALL ensure_index('attendance', 'idx_attendance_school', "KEY idx_attendance_school (school_id)");
