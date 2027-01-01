@@ -2808,3 +2808,16 @@ SET @idx_exists := (SELECT COUNT(*) FROM information_schema.statistics
                     WHERE table_schema = DATABASE() AND table_name = 'bookings' AND index_name = 'uniq_bookings_bill_no');
 SET @sql := IF(@idx_exists > 0, 'ALTER TABLE bookings DROP INDEX uniq_bookings_bill_no', 'SELECT "index not present"');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+
+-- =====================================
+-- attendance.change_source: add 'car_maintenance' (a class cancelled because
+-- its car went into maintenance). schema.sql only adds missing columns.
+-- =====================================
+SET @needs := (SELECT COUNT(*) FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'attendance'
+                 AND column_name = 'change_source' AND column_type NOT LIKE '%car_maintenance%');
+SET @sql := IF(@needs > 0,
+  'ALTER TABLE attendance MODIFY COLUMN change_source ENUM(''manual'',''student_cancel'',''student_replacement'',''car_maintenance'') NOT NULL DEFAULT ''manual''',
+  'SELECT "exists"');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;

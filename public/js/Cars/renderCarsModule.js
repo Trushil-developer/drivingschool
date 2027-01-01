@@ -3,6 +3,13 @@ function formatDate(dateStr) {
     return new Date(dateStr).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 }
 
+// '2027-01-02 14:30' → '2:30 PM 02/01/2027'
+function formatMoment(s) {
+    const [d, t] = s.split(' ');
+    const [h, m] = t.split(':').map(Number);
+    return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'} ${d.split('-').reverse().join('/')}`;
+}
+
 window.renderCarsModule = function (tableWrap, tabRenderers, currentTab) {
     return async function () {
         try {
@@ -28,6 +35,7 @@ window.renderCarsModule = function (tableWrap, tabRenderers, currentTab) {
                             <th>15 Days Price</th>
                             <th>21 Days Price</th>
                             <th>Active</th>
+                            <th>Maintenance</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
@@ -49,6 +57,12 @@ window.renderCarsModule = function (tableWrap, tabRenderers, currentTab) {
                                     <input type="checkbox" class="car-active-switch" data-id="${c.id}" ${c.inactive ? '' : 'checked'}>
                                 </td>
                                 <td>
+                                    ${c.maintenance
+                                        ? `<span class="tag-pill" style="background:#fef3c7; color:#92400e;">🔧 In maintenance</span>
+                                           ${c.maintenance_until_at ? `<div style="font-size:12px; color:#6b7280; margin-top:2px;">till ${formatMoment(c.maintenance_until_at)}</div>` : ''}`
+                                        : '-'}
+                                </td>
+                                <td>
                                     <button class="btn edit"
                                         data-id="${c.id}"
                                         data-name="${c.car_name || ''}"
@@ -65,12 +79,13 @@ window.renderCarsModule = function (tableWrap, tabRenderers, currentTab) {
                                         data-price_21_days="${c.price_21_days ?? 0}"
                                     >Edit</button>
                                     <button class="btn meter" data-id="${c.id}" data-name="${c.car_name || ''}">Meter</button>
+                                    <button class="btn maintenance" data-id="${c.id}">${c.maintenance ? 'End Maintenance' : 'Maintenance'}</button>
                                     <button class="btn delete" data-id="${c.id}">Delete</button>
                                 </td>
                             </tr>
 
                             <tr class="car-details hidden" id="details-${c.id}">
-                                <td colspan="8">
+                                <td colspan="10">
                                     <strong>Tag:</strong> ${c.tag || '-'} <br>
                                     <strong>15 Days Price:</strong> ₹ ${c.price_15_days ?? '0.00'} <br>
                                     <strong>21 Days Price:</strong> ₹ ${c.price_21_days ?? '0.00'} <br>
@@ -120,6 +135,16 @@ window.renderCarsModule = function (tableWrap, tabRenderers, currentTab) {
             tableWrap.querySelectorAll('.btn.meter').forEach(btn => {
                 btn.addEventListener('click', () => {
                     window.openCarMeterModal(btn.dataset.id, btn.dataset.name, tabRenderers, currentTab)();
+                });
+            });
+
+            // -----------------------------
+            // Maintenance button
+            // -----------------------------
+            tableWrap.querySelectorAll('.btn.maintenance').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const car = rows.find(c => String(c.id) === btn.dataset.id);
+                    if (car) window.openCarMaintenanceModal(car, tabRenderers, currentTab)();
                 });
             });
 

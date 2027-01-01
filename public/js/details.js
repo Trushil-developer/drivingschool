@@ -428,14 +428,18 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                 <div class="ah-header">
                     <div>
                         <h3>Attendance History</h3>
-                        <p>${bk.customer_name} &middot; ${bk.branch}</p>
+                        <p>${escHtml(bk.customer_name)} &middot; ${escHtml(bk.branch)}</p>
                     </div>
-                    <button class="ah-close">&times;</button>
+                    <div class="ah-header-actions">
+                        <button class="ah-print-btn" id="ahPrintBtn" disabled title="Print or save as PDF">Print / PDF</button>
+                        <button class="ah-close">&times;</button>
+                    </div>
                 </div>
                 <div class="ah-summary" id="ahSummary">
                     <span class="ah-stat ah-stat--total"><strong id="ahTotal">…</strong> Recorded</span>
                     <span class="ah-stat ah-stat--present"><strong id="ahPresent">…</strong> Present</span>
                     <span class="ah-stat ah-stat--absent"><strong id="ahAbsent">…</strong> Absent</span>
+                    <span class="ah-stat" id="ahCancelledStat" style="display:none;"><strong id="ahCancelled">0</strong> Cancelled (car maintenance)</span>
                 </div>
                 <div class="ah-body">
                     <table class="ah-table">
@@ -444,11 +448,14 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                                 <th>Date</th>
                                 <th>Slot</th>
                                 <th>Status</th>
+                                <th>Car</th>
+                                <th>Instructor</th>
+                                <th>Trip</th>
                                 <th>Marked At</th>
                                 <th></th>
                             </tr>
                         </thead>
-                        <tbody id="ahBody"><tr><td colspan="5" class="ah-empty">Loading…</td></tr></tbody>
+                        <tbody id="ahBody"><tr><td colspan="8" class="ah-empty">Loading…</td></tr></tbody>
                     </table>
                 </div>
             </div>
@@ -469,7 +476,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
             const tbody = overlay.querySelector('#ahBody');
 
             if (records.length === 0) {
-                tbody.innerHTML = `<tr><td colspan="5" class="ah-empty">No attendance recorded yet.</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="8" class="ah-empty">No attendance recorded yet.</td></tr>`;
                 overlay.querySelector('#ahTotal').textContent = 0;
                 overlay.querySelector('#ahPresent').textContent = 0;
                 overlay.querySelector('#ahAbsent').textContent = 0;
@@ -487,10 +494,13 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                 const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
                 const recordedSoFar = recs.filter(r => r.date <= todayStr);
                 const presentCount = recordedSoFar.filter(r => r.present == 1).length;
-                const absentCount  = recordedSoFar.filter(r => r.present == 0).length;
+                const absentCount  = recordedSoFar.filter(r => r.present == 0 && !isMaintenanceCancel(r)).length;
+                const cancelledCount = recordedSoFar.filter(isMaintenanceCancel).length;
                 overlay.querySelector('#ahTotal').textContent   = recordedSoFar.length;
                 overlay.querySelector('#ahPresent').textContent = presentCount;
                 overlay.querySelector('#ahAbsent').textContent  = absentCount;
+                overlay.querySelector('#ahCancelled').textContent = cancelledCount;
+                overlay.querySelector('#ahCancelledStat').style.display = cancelledCount ? '' : 'none';
 
                 tbody.innerHTML = recs.map(r => {
                     const slotLabel = r.time ? to12HourFromDB(r.time) : '—';
@@ -498,7 +508,9 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     const isAdHoc  = r.source === 'ad_hoc';
                     const badge = isPresent
                         ? `<span class="ah-badge ah-badge--present">Present</span>`
-                        : `<span class="ah-badge ah-badge--absent">Absent</span>`;
+                        : isMaintenanceCancel(r)
+                            ? `<span class="ah-badge ah-badge--cancelled">Cancelled · car maintenance</span>`
+                            : `<span class="ah-badge ah-badge--absent">Absent</span>`;
                     const sourceTag = isAdHoc
                         ? `<span style="font-size:10px;color:#7c3aed;background:#ede9fe;padding:1px 5px;border-radius:3px;margin-left:4px;">Ad-hoc</span>`
                         : '';
@@ -512,6 +524,9 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                             <td>${r.date}</td>
                             <td>${slotLabel}${sourceTag}</td>
                             <td>${badge}</td>
+                            <td>${escHtml(r.car_name) || '—'}</td>
+                            <td>${escHtml(r.instructor_name) || '—'}</td>
+                            <td class="ah-trip-cell">${tripCellHtml(r)}</td>
                             <td style="color:#64748b; font-size:12px;">${r.marked_at || '—'}</td>
                             <td>${deleteBtn}</td>
                         </tr>`;
@@ -545,10 +560,161 @@ import { openSlotPicker } from "./globals/slotPicker.js";
 
             renderRows(records);
 
+            const printBtn = overlay.querySelector('#ahPrintBtn');
+            printBtn.disabled = false;
+            printBtn.addEventListener('click', () => printAttendanceReport(bk, records));
+
         } catch (err) {
             overlay.querySelector('#ahBody').innerHTML =
-                `<tr><td colspan="4" class="ah-empty" style="color:#dc2626;">Failed to load history.</td></tr>`;
+                `<tr><td colspan="8" class="ah-empty" style="color:#dc2626;">Failed to load history.</td></tr>`;
         }
+    }
+
+    // The school cancelled this class because the car was in maintenance, so it
+    // isn't an absence.
+    function isMaintenanceCancel(r) {
+        return r.present == 0 && r.change_source === 'car_maintenance';
+    }
+
+    function escHtml(v) {
+        if (v === null || v === undefined) return '';
+        return String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    const TRIP_APPROVAL_LABEL = { approved: 'Approved', pending: 'Pending approval', rejected: 'Rejected' };
+
+    // Same format as Trip Logs: "45 min", "1h 5m".
+    function fmtMins(mins) {
+        if (mins === null || mins === undefined) return '—';
+        const m = Number(mins);
+        return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${m % 60}m`;
+    }
+
+    // A present day with no trip log was marked straight from the Schedule
+    // (or by hand) — say so, and by whom, as Trip Logs does.
+    function noTripLabel(r) {
+        return `Marked from schedule${r.marked_by_type ? ` by ${escHtml(r.marked_by_type)}` : ''}`;
+    }
+
+    // Trip log details for a present day: real start–end time, duration,
+    // odometer readings and km, plus the manager's approval status.
+    function tripCellHtml(r) {
+        const t = r.trip;
+        if (!t) return r.present == 1 ? `<span class="ah-trip-none">No trip log · ${noTripLabel(r)}</span>` : '—';
+        const time = `${to12HourFromDB(t.start_time)} – ${t.end_time ? to12HourFromDB(t.end_time) : '—'}`;
+        const meter = t.start_odometer != null
+            ? `Meter ${t.start_odometer} → ${t.end_odometer ?? '—'}${t.km != null ? ` (${t.km} km)` : ''}`
+            : '';
+        const status = t.approval_status || 'pending';
+        return `
+            <div>${time} · ${fmtMins(t.duration_mins)}</div>
+            ${meter ? `<div class="ah-trip-sub">${meter}</div>` : ''}
+            <span class="ah-trip-status ah-trip-status--${status}">${TRIP_APPROVAL_LABEL[status] || status}</span>`;
+    }
+
+    // Opens a printable attendance report (the browser's print dialog can
+    // "Save as PDF"), with the trip details for every present day.
+    function printAttendanceReport(bk, recs) {
+        const now = new Date();
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        // Upcoming (future) slots aren't attendance yet — leave them out of the report.
+        const soFar = [...recs]
+            .filter(r => r.date <= todayStr)
+            .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+        const present = soFar.filter(r => r.present == 1);
+        const cancelled = soFar.filter(isMaintenanceCancel);
+        const absent = soFar.filter(r => r.present == 0 && !isMaintenanceCancel(r));
+        const totalKm = present.reduce((sum, r) => sum + (r.trip?.km ?? 0), 0);
+        const totalMins = present.reduce((sum, r) => sum + (r.trip?.duration_mins ?? 0), 0);
+        const withTrip = present.filter(r => r.trip).length;
+
+        const rowsHtml = soFar.map((r, i) => {
+            const t = r.trip;
+            const isPresent = r.present == 1;
+            const statusLabel = isPresent ? 'Present' : isMaintenanceCancel(r) ? 'Cancelled (car maintenance)' : 'Absent';
+            return `
+                <tr class="${isPresent ? 'present' : 'absent'}">
+                    <td>${i + 1}</td>
+                    <td>${escHtml(r.date)}</td>
+                    <td>${r.time ? to12HourFromDB(r.time) : '—'}${r.source === 'ad_hoc' ? ' <small>(Ad-hoc)</small>' : ''}</td>
+                    <td>${statusLabel}</td>
+                    <td>${escHtml(r.car_name) || '—'}</td>
+                    <td>${escHtml(r.instructor_name) || '—'}</td>
+                    <td>${t ? to12HourFromDB(t.start_time) : '—'}</td>
+                    <td>${t && t.end_time ? to12HourFromDB(t.end_time) : '—'}</td>
+                    <td>${t ? fmtMins(t.duration_mins) : '—'}</td>
+                    <td>${t && t.start_odometer != null ? t.start_odometer : '—'}</td>
+                    <td>${t && t.end_odometer != null ? t.end_odometer : '—'}</td>
+                    <td>${t && t.km != null ? t.km : '—'}</td>
+                    <td>${t ? (TRIP_APPROVAL_LABEL[t.approval_status] || escHtml(t.approval_status)) : (isPresent ? `No trip log (${noTripLabel(r)})` : '—')}</td>
+                </tr>`;
+        }).join('');
+
+        const info = [
+            ['Student', bk.customer_name],
+            ['Mobile', bk.mobile_no],
+            ['Branch', bk.branch],
+            ['Booked Car', bk.car_name],
+            ['Instructor', bk.instructor_name],
+            ['Course', bk.training_days ? `${bk.training_days} days` : ''],
+            ['Starting From', bk.starting_from ? formatDate(bk.starting_from) : ''],
+            ['Booking ID', bk.id],
+        ].map(([k, v]) => `<div><span>${k}:</span> <strong>${escHtml(v) || '—'}</strong></div>`).join('');
+
+        const title = `Attendance Report - ${escHtml(bk.customer_name)}`;
+        const w = window.open('', '', 'width=1100,height=800');
+        if (!w) return alert('Please allow pop-ups to print the report.');
+        w.document.write(`
+            <html>
+            <head>
+                <title>${title}</title>
+                <style>
+                    @page { size: A4 landscape; margin: 12mm; }
+                    body { font-family: Arial, sans-serif; color: #111; font-size: 12px; margin: 0; padding: 8px; }
+                    h2 { margin: 0 0 4px; font-size: 18px; }
+                    .generated { color: #555; font-size: 11px; margin-bottom: 12px; }
+                    .info { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px 16px; margin-bottom: 12px; }
+                    .info span { color: #555; }
+                    .summary { display: flex; gap: 18px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid #ccc; background: #f6f6f6; margin-bottom: 12px; }
+                    table { width: 100%; border-collapse: collapse; }
+                    th, td { border: 1px solid #888; padding: 5px 6px; text-align: left; font-size: 11px; }
+                    th { background: #eee; }
+                    tr.absent td { color: #777; }
+                    tr { page-break-inside: avoid; }
+                    .sign { display: flex; justify-content: space-between; margin-top: 40px; }
+                    .sign div { border-top: 1px solid #000; padding-top: 4px; width: 200px; text-align: center; }
+                </style>
+            </head>
+            <body>
+                <h2>Attendance Report</h2>
+                <div class="generated">Generated on ${now.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</div>
+                <div class="info">${info}</div>
+                <div class="summary">
+                    <div>Recorded: <strong>${soFar.length}</strong></div>
+                    <div>Present: <strong>${present.length}</strong></div>
+                    <div>Absent: <strong>${absent.length}</strong></div>
+                    ${cancelled.length ? `<div>Cancelled (car maintenance): <strong>${cancelled.length}</strong></div>` : ''}
+                    <div>Present days with trip log: <strong>${withTrip}</strong></div>
+                    <div>Total driving time: <strong>${fmtMins(totalMins)}</strong></div>
+                    <div>Total distance: <strong>${totalKm} km</strong></div>
+                </div>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>#</th><th>Date</th><th>Slot</th><th>Status</th><th>Car</th><th>Instructor</th>
+                            <th>Trip Start</th><th>Trip End</th><th>Duration</th><th>Start Meter</th><th>End Meter</th><th>KM</th><th>Trip Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml || '<tr><td colspan="13">No attendance recorded yet.</td></tr>'}</tbody>
+                </table>
+                <div class="sign"><div>Student Signature</div><div>Authorised Signature</div></div>
+            </body>
+            </html>
+        `);
+        w.document.close();
+        w.focus();
+        w.onafterprint = () => w.close();
+        setTimeout(() => w.print(), 200);
     }
 
     function to12HourFromDB(t) {

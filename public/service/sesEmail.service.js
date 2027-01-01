@@ -316,3 +316,75 @@ export async function sendAppLaunchAnnouncementEmail(email, { bookingId, custome
     bookingId
   );
 }
+
+// Sent when a student hasn't come for 4 class days (routes/absenceReminder.js).
+// lastPresent is 'YYYY-MM-DD', or null if they haven't had a lesson yet.
+export async function sendAbsenceReminderEmail(email, { customerName, lastPresent }) {
+  const name = escapeHtml(customerName || "there");
+  const lastDate = lastPresent ? lastPresent.split("-").reverse().join("/") : null;
+  const en = lastDate
+    ? `We haven't seen you in class since your last lesson on <b>${lastDate}</b>.`
+    : `Your course has started, but we haven't seen you in class yet.`;
+  const gu = lastDate
+    ? `<b>${lastDate}</b> ના છેલ્લા ક્લાસ પછી તમે ડ્રાઇવિંગ ક્લાસમાં આવ્યા નથી.`
+    : `તમારો કોર્સ શરૂ થઈ ગયો છે, પરંતુ તમે હજી ક્લાસમાં આવ્યા નથી.`;
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:20px;"><tr><td align="center">
+<table width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border-radius:10px;overflow:hidden;">
+<tr><td style="background:#1a73e8;padding:16px 20px;text-align:center;"><h1 style="margin:0;font-size:20px;color:#ffffff;">Dwarkesh Motor Driving School</h1></td></tr>
+<tr><td style="padding:24px;color:#333;font-size:15px;line-height:1.6;">
+<p style="margin-top:0;">Hi ${name},</p>
+<p>${en}</p>
+<p style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px;"><b>Your course is valid for only 28 days.</b><br>Please come regularly so you can finish all your lessons in time.</p>
+<p>If you can't come right now, call us on <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a>.</p>
+<hr style="border:none;border-top:1px solid #eee;margin:20px 0;">
+<p>${gu}</p>
+<p style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px;"><b>તમારા કોર્સની વેલિડિટી માત્ર 28 દિવસની જ છે.</b><br>બધા ક્લાસ સમયસર પૂરા કરવા માટે કૃપા કરીને નિયમિત આવો.</p>
+<p>હમણાં આવી શકો તેમ ન હો, તો અમને <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a> પર ફોન કરો.</p>
+<p style="font-size:12px;color:#777;margin-bottom:0;">Already attended recently? Please tell your instructor so we can correct your attendance.</p>
+</td></tr></table></td></tr></table></body></html>`;
+  return ses.send(new SendEmailCommand({
+    Source: "Dwarkesh Motor Driving School <info@dwarkeshdrivingschool.com>",
+    Destination: { ToAddresses: [email] },
+    Message: {
+      Subject: { Charset: "UTF-8", Data: "We miss you in class – your course is valid for only 28 days" },
+      Body: { Html: { Charset: "UTF-8", Data: html } },
+    },
+  }));
+}
+
+// Sent when an admin puts a car into maintenance and cancels its classes
+// (routes/carMaintenance.js). classes: [{ date: 'DD/MM/YYYY', time: '2:30 PM' }]
+export async function sendClassesCancelledEmail(email, { customerName, classes }) {
+  const name = escapeHtml(customerName || "there");
+  const list = classes.map(c => `<li>${escapeHtml(c.date)} &middot; ${escapeHtml(c.time)}</li>`).join("");
+  const one = classes.length === 1;
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:20px;"><tr><td align="center">
+<table width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border-radius:10px;overflow:hidden;">
+<tr><td style="background:#1a73e8;padding:16px 20px;text-align:center;"><h1 style="margin:0;font-size:20px;color:#ffffff;">Dwarkesh Motor Driving School</h1></td></tr>
+<tr><td style="padding:24px;color:#333;font-size:15px;line-height:1.6;">
+<p style="margin-top:0;">Hi ${name},</p>
+<p>Your training car is under maintenance, so ${one ? "this class is" : "these classes are"} <b>cancelled</b>:</p>
+<ul style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px 12px 32px;margin:0 0 12px;">${list}</ul>
+<p>A cancelled class doesn't use up one of your sessions. Your other classes continue as usual. We're sorry for the trouble.</p>
+<p>Questions? Call us on <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a>.</p>
+<hr style="border:none;border-top:1px solid #eee;margin:20px 0;">
+<p>તમારી ટ્રેનિંગ કાર મેન્ટેનન્સમાં છે, તેથી નીચેના ક્લાસ <b>રદ</b> કરવામાં આવ્યા છે:</p>
+<ul style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px 12px 32px;margin:0 0 12px;">${list}</ul>
+<p>રદ થયેલો ક્લાસ તમારા સેશનમાંથી ગણાશે નહીં. તમારા બાકીના ક્લાસ રાબેતા મુજબ ચાલુ રહેશે. અસુવિધા બદલ દિલગીર છીએ.</p>
+<p>કોઈ પ્રશ્ન હોય તો અમને <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a> પર ફોન કરો.</p>
+</td></tr></table></td></tr></table></body></html>`;
+  return ses.send(new SendEmailCommand({
+    Source: "Dwarkesh Motor Driving School <info@dwarkeshdrivingschool.com>",
+    Destination: { ToAddresses: [email] },
+    Message: {
+      Subject: { Charset: "UTF-8", Data: one ? "Your driving class is cancelled – car under maintenance" : "Your driving classes are cancelled – car under maintenance" },
+      Body: { Html: { Charset: "UTF-8", Data: html } },
+    },
+  }));
+}

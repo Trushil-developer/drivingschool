@@ -1,13 +1,24 @@
 import express from 'express';
 import { dbPool } from '../server.js';
 import { requireAdmin, toMySQLDate, maxPastOdometer, logAudit } from '../server.js';
+import { findClassesToCancel, cancelClasses, notifyCancellations, windowTooLong, MAX_WINDOW_DAYS } from './carMaintenance.js';
+import { parseMoment } from './carMaintenanceRules.js';
 
 const router = express.Router();
 
 // ---------- GET all active cars ----------
 router.get('/', async (req, res, next) => {
   try {
-    const [rows] = await dbPool.query('SELECT * FROM cars WHERE school_id = 1 ORDER BY id ASC');
+    // A maintenance window that has ended switches itself off.
+    await dbPool.query(
+      `UPDATE cars SET maintenance = 0
+       WHERE school_id = 1 AND maintenance = 1 AND maintenance_until IS NOT NULL AND maintenance_until <= NOW()`
+    );
+    const [rows] = await dbPool.query(
+      `SELECT *, DATE_FORMAT(maintenance_from, '%Y-%m-%d %H:%i') AS maintenance_from_at,
+              DATE_FORMAT(maintenance_until, '%Y-%m-%d %H:%i') AS maintenance_until_at
+       FROM cars WHERE school_id = 1 ORDER BY id ASC`
+    );
     res.json({ success: true, cars: rows });
   } catch (err) {
     console.error('FETCH CARS ERROR:', err);
@@ -141,6 +152,105 @@ router.patch('/:id/active', requireAdmin, async (req, res, next) => {
     res.json({ success: true });
   } catch (err) {
     console.error('TOGGLE CAR ACTIVE ERROR:', err);
+    next(err);
+  }
+});
+
+// ---------- MAINTENANCE ----------
+// Reads and checks { from, until } ('YYYY-MM-DDTHH:MM', IST) from the body.
+function maintenanceWindow(body) {
+  const from = parseMoment(body?.from);
+  const until = parseMoment(body?.until);
+  if (!from || !until) return { error: 'Pick both a start and an end date and time.' };
+  if (until <= from) return { error: 'The end must be after the start.' };
+  if (windowTooLong(from, until)) return { error: `The window can be at most ${MAX_WINDOW_DAYS} days.` };
+  return { from, until };
+}
+
+async function loadCar(id, schoolId) {
+  const [[car]] = await dbPool.query('SELECT id, car_name FROM cars WHERE id=? AND school_id=? LIMIT 1', [id, schoolId]);
+  return car || null;
+}
+
+const publicClass = c => ({
+  date: c.date, time: c.time, customer_name: c.customerName, instructor_name: c.instructorName,
+  branch: c.branch, kind: c.kind,
+});
+
+// Which classes putting the car into maintenance for this window would cancel
+// (for the confirm step of the admin dialog; nothing is changed).
+router.post('/:id/maintenance/preview', requireAdmin, async (req, res, next) => {
+  const win = maintenanceWindow(req.body);
+  if (win.error) return res.json({ success: false, error: win.error });
+  try {
+    const car = await loadCar(req.params.id, req.schoolId);
+    if (!car) return res.json({ success: false, error: 'Car not found' });
+    const classes = await findClassesToCancel(dbPool, { schoolId: req.schoolId, carName: car.car_name, ...win });
+    res.json({ success: true, classes: classes.map(publicClass) });
+  } catch (err) {
+    console.error('CAR MAINTENANCE PREVIEW ERROR:', err);
+    next(err);
+  }
+});
+
+// Turn maintenance on or off.
+//   { maintenance: false }                                  → off
+//   { maintenance: true, cancel_classes: false }            → on, classes untouched
+//   { maintenance: true, cancel_classes: true, from, until } → on for that window,
+//     its classes cancelled and the students + instructors told
+router.patch('/:id/maintenance', requireAdmin, async (req, res, next) => {
+  const on = !!req.body?.maintenance;
+  const cancel = on && !!req.body?.cancel_classes;
+  const win = cancel ? maintenanceWindow(req.body) : {};
+  if (win.error) return res.json({ success: false, error: win.error });
+
+  const actorId = req.session.adminId;
+  const actorType = req.session.adminRole || 'instructor';
+
+  try {
+    const car = await loadCar(req.params.id, req.schoolId);
+    if (!car) return res.json({ success: false, error: 'Car not found' });
+
+    if (!cancel) {
+      await dbPool.query(
+        `UPDATE cars SET maintenance=?, maintenance_from=?, maintenance_until=NULL, updated_by_id=?, updated_by_type=?
+         WHERE id=? AND school_id=?`,
+        [on ? 1 : 0, on ? new Date() : null, actorId, actorType, car.id, req.schoolId]
+      );
+      await logAudit(req, {
+        action: on ? 'car.maintenance_on' : 'car.maintenance_off',
+        entityType: 'car', entityId: car.id, details: { car_name: car.car_name, cancel_classes: false },
+      });
+      return res.json({ success: true, cancelled: 0 });
+    }
+
+    const conn = await dbPool.getConnection();
+    let classes, cancelled;
+    try {
+      await conn.beginTransaction();
+      classes = await findClassesToCancel(conn, { schoolId: req.schoolId, carName: car.car_name, ...win });
+      cancelled = await cancelClasses(conn, classes, { schoolId: req.schoolId, actorId, actorType });
+      await conn.query(
+        `UPDATE cars SET maintenance=1, maintenance_from=?, maintenance_until=?, updated_by_id=?, updated_by_type=?
+         WHERE id=? AND school_id=?`,
+        [win.from, win.until, actorId, actorType, car.id, req.schoolId]
+      );
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    const notified = await notifyCancellations(req.schoolId, car.car_name, classes);
+    await logAudit(req, {
+      action: 'car.maintenance_on', entityType: 'car', entityId: car.id,
+      details: { car_name: car.car_name, cancel_classes: true, from: win.from, until: win.until, cancelled, notified },
+    });
+    res.json({ success: true, cancelled, notified, classes: classes.map(publicClass) });
+  } catch (err) {
+    console.error('CAR MAINTENANCE ERROR:', err);
     next(err);
   }
 });

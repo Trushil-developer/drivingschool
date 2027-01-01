@@ -248,6 +248,7 @@ export const WHATSAPP_FIELDS = {
   enquiry_course: "Enquiry course",
   enquiry_branch: "Enquiry branch",
   today_time: "Today's lesson time",
+  cancelled_classes: "Cancelled class(es)",
 };
 
 export const WHATSAPP_EVENTS = {
@@ -265,6 +266,11 @@ export const WHATSAPP_EVENTS = {
     label: "Lesson reminder — 2 hours before",
     description: "Sent ~2 hours before each scheduled lesson (Mon–Sat), alongside the app push notification.",
     fields: ["customer_name", "booking_id", "today_time", "branch", "car_name", "instructor_name"],
+  },
+  class_cancelled: {
+    label: "Classes cancelled — car under maintenance",
+    description: "Sent when an admin puts a car into maintenance and chooses to cancel its classes. Alongside the app push notification and email.",
+    fields: ["customer_name", "booking_id", "cancelled_classes", "branch", "car_name", "instructor_name"],
   },
 };
 
@@ -326,6 +332,17 @@ export async function notifyLessonReminder(schoolId, bookingId, time) {
   return fireAutomation(schoolId, "lesson_reminder", {
     to: b.whatsapp_no || b.mobile_no, contactName: b.customer_name, refId: b.id,
     fields: { ...bookingFields(b), today_time: fmtTime(time) },
+  });
+}
+
+// classes: [{ date: 'YYYY-MM-DD', time: 'HH:MM' }]
+export async function notifyClassesCancelled(schoolId, bookingId, classes) {
+  const [[b]] = await dbPool.query(`SELECT * FROM bookings WHERE id = ? LIMIT 1`, [bookingId]);
+  if (!b) return;
+  const list = classes.map(c => `${fmtDate(`${c.date}T00:00:00+05:30`)} ${fmtTime(c.time)}`).join(", ");
+  return fireAutomation(schoolId, "class_cancelled", {
+    to: b.whatsapp_no || b.mobile_no, contactName: b.customer_name, refId: b.id,
+    fields: { ...bookingFields(b), cancelled_classes: list },
   });
 }
 
