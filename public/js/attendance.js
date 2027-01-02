@@ -171,7 +171,7 @@
             tableBody.innerHTML = '';
 
             const startDate = new Date(booking.starting_from);
-            const totalDays = 30 + Number(booking.extended_days || 0);
+            const totalDays = 30 + Number(booking.extended_days || 0) + Number(booking.school_cancelled_days || 0);
 
             if (booking.hold_from && booking.resume_from) {
                 const holdStart = new Date(booking.hold_from);

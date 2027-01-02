@@ -36,7 +36,7 @@ export function absentSince({ starting_from, last_present, resume_from, approved
 // doesn't message everyone who stopped coming weeks ago.
 export function isReminderDue(booking, today) {
   if (!booking.starting_from || booking.starting_from > today) return false;
-  const lastValidDay = addDays(booking.starting_from, COURSE_VALIDITY_DAYS + (Number(booking.extended_days) || 0));
+  const lastValidDay = addDays(booking.starting_from, COURSE_VALIDITY_DAYS + (Number(booking.extended_days) || 0) + (Number(booking.school_cancelled_days) || 0));
   if (today > lastValidDay) return false;
   const days = classDaysSince(absentSince(booking), today, booking.cancelled_days);
   return days === ABSENT_CLASS_DAYS || days === ABSENT_CLASS_DAYS + 1;

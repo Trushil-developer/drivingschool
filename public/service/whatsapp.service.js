@@ -272,6 +272,12 @@ export const WHATSAPP_EVENTS = {
     description: "Sent when an admin puts a car into maintenance and chooses to cancel its classes. Alongside the app push notification and email.",
     fields: ["customer_name", "booking_id", "cancelled_classes", "branch", "car_name", "instructor_name"],
   },
+  // Its own event: the template approved for class_cancelled talks about the car.
+  class_cancelled_absent: {
+    label: "Classes cancelled — instructor not available",
+    description: "Sent when an instructor is marked absent for today and their remaining classes are cancelled. Alongside the app push notification and email.",
+    fields: ["customer_name", "booking_id", "cancelled_classes", "branch", "car_name", "instructor_name"],
+  },
 };
 
 export async function getAutomation(schoolId, eventKey) {
@@ -335,12 +341,13 @@ export async function notifyLessonReminder(schoolId, bookingId, time) {
   });
 }
 
-// classes: [{ date: 'YYYY-MM-DD', time: 'HH:MM' }]
-export async function notifyClassesCancelled(schoolId, bookingId, classes) {
+// classes: [{ date: 'YYYY-MM-DD', time: 'HH:MM' }]; reason as in
+// SCHOOL_CANCEL_REASONS (routes/carMaintenanceRules.js).
+export async function notifyClassesCancelled(schoolId, bookingId, classes, reason) {
   const [[b]] = await dbPool.query(`SELECT * FROM bookings WHERE id = ? LIMIT 1`, [bookingId]);
   if (!b) return;
   const list = classes.map(c => `${fmtDate(`${c.date}T00:00:00+05:30`)} ${fmtTime(c.time)}`).join(", ");
-  return fireAutomation(schoolId, "class_cancelled", {
+  return fireAutomation(schoolId, reason === "instructor_absent" ? "class_cancelled_absent" : "class_cancelled", {
     to: b.whatsapp_no || b.mobile_no, contactName: b.customer_name, refId: b.id,
     fields: { ...bookingFields(b), cancelled_classes: list },
   });

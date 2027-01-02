@@ -6,7 +6,7 @@ import { dbPool, claimNotificationOnce } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
 import { sendAbsenceReminderEmail } from "../public/service/sesEmail.service.js";
 import { normalizeEmail, isPlaceholderEmail, resolveEmailOwner } from "./emailIdentity.js";
-import { MAINTENANCE_DELETED_BY } from "./carMaintenanceRules.js";
+import { loadCancelledDays } from "./classCancellation.js";
 import { absentSince, isReminderDue, COURSE_VALIDITY_DAYS } from "./absenceReminderRules.js";
 
 const PUSH = {
@@ -16,32 +16,12 @@ const PUSH = {
   data: { screen: "Classes" },
 };
 
-// Days the school cancelled a class because the car was in maintenance
-// (cancelClasses in carMaintenance.js): the student isn't absent on those.
-async function loadMaintenanceDays(bookingIds) {
-  const days = new Map();
-  if (!bookingIds.length) return days;
-  const [rows] = await dbPool.query(
-    `SELECT booking_id, DATE_FORMAT(date, '%Y-%m-%d') AS day FROM attendance
-     WHERE booking_id IN (?) AND present = 0 AND change_source = 'car_maintenance'
-     UNION
-     SELECT booking_id, DATE_FORMAT(date, '%Y-%m-%d') AS day FROM schedule_slots_deletions
-     WHERE booking_id IN (?) AND deleted_by_name = ?`,
-    [bookingIds, bookingIds, MAINTENANCE_DELETED_BY]
-  );
-  for (const r of rows) {
-    if (!days.has(r.booking_id)) days.set(r.booking_id, []);
-    days.get(r.booking_id).push(r.day);
-  }
-  return days;
-}
-
 // Active = approved, started, not on hold, completed or expired. A lesson
 // counts from any source: marked attendance, an extra slot, or a started trip
 // (which may still be waiting for a manager's approval).
 async function loadActiveBookings() {
   const [rows] = await dbPool.query(
-    `SELECT b.id, b.school_id, b.customer_name, b.mobile_no, b.email, b.extended_days,
+    `SELECT b.id, b.school_id, b.customer_name, b.mobile_no, b.email, b.extended_days, b.school_cancelled_days,
             DATE_FORMAT(b.starting_from, '%Y-%m-%d') AS starting_from,
             DATE_FORMAT(b.resume_from, '%Y-%m-%d') AS resume_from,
             DATE_FORMAT(b.approved_at, '%Y-%m-%d') AS approved_on,
@@ -55,7 +35,8 @@ async function loadActiveBookings() {
      FROM bookings b
      WHERE b.attendance_status = 'Active' AND b.hold_status = 0 AND b.starting_from <= CURDATE()`
   );
-  const cancelled = await loadMaintenanceDays(rows.map(r => r.id));
+  // The student isn't absent on days the school cancelled the class itself.
+  const cancelled = await loadCancelledDays(dbPool, rows.map(r => r.id));
   return rows.map(r => ({
     ...r,
     cancelled_days: cancelled.get(r.id) ?? [],

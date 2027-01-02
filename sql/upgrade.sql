@@ -2821,3 +2821,35 @@ SET @sql := IF(@needs > 0,
   'ALTER TABLE attendance MODIFY COLUMN change_source ENUM(''manual'',''student_cancel'',''student_replacement'',''car_maintenance'') NOT NULL DEFAULT ''manual''',
   'SELECT "exists"');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+
+-- =====================================
+-- attendance.change_source: add 'instructor_absent' (a class cancelled because
+-- its instructor was marked absent).
+-- =====================================
+SET @needs := (SELECT COUNT(*) FROM information_schema.columns
+               WHERE table_schema = DATABASE() AND table_name = 'attendance'
+                 AND column_name = 'change_source' AND column_type NOT LIKE '%instructor_absent%');
+SET @sql := IF(@needs > 0,
+  'ALTER TABLE attendance MODIFY COLUMN change_source ENUM(''manual'',''student_cancel'',''student_replacement'',''car_maintenance'',''instructor_absent'') NOT NULL DEFAULT ''manual''',
+  'SELECT "exists"');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+
+-- =====================================
+-- bookings.school_cancelled_days: count the classes already cancelled for car
+-- maintenance before the column existed (same count as refreshCancelledDays in
+-- routes/classCancellation.js). The nightly job then updates the statuses.
+-- =====================================
+UPDATE bookings b
+JOIN (
+  SELECT booking_id, COUNT(DISTINCT day) AS days FROM (
+    SELECT booking_id, date AS day FROM attendance
+    WHERE present = 0 AND change_source IN ('car_maintenance', 'instructor_absent')
+    UNION ALL
+    SELECT booking_id, date FROM schedule_slots_deletions
+    WHERE deleted_by_name IN ('Car maintenance', 'Instructor absent')
+  ) c GROUP BY booking_id
+) x ON x.booking_id = b.id
+SET b.school_cancelled_days = x.days
+WHERE b.school_cancelled_days <> x.days;

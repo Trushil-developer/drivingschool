@@ -1039,7 +1039,7 @@ async function fetchBookedSlots(branch, car, date) {
             end.setTime(today.getTime());
             end.setDate(end.getDate() + remaining + 3);
         } else {
-            end.setDate(start.getDate() + 29);
+            end.setDate(start.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
         }
 
         const selectedTime = new Date(date).getTime();

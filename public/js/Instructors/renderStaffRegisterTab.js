@@ -1,7 +1,7 @@
 // Instructors → Attendance: the daily present / absent register for every
 // instructor, manager and admin. Clock-in data is shown as a hint; an admin or
-// manager makes the call. Marking an instructor absent for today offers to
-// inform that instructor's customers who have a lesson today.
+// manager makes the call. Marking an instructor absent for today cancels
+// the classes they have left and informs those customers.
 (function () {
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');
@@ -40,38 +40,57 @@
         return window.api(url, opts);
     }
 
-    // Absent → "Do you want to inform customers?" (Yes / No). Resolves to
-    // true / false, or null if cancelled.
-    async function askInformCustomers(person, date) {
+    // Absent → shows the classes that will be cancelled. Resolves to true to go
+    // ahead, false to go back.
+    async function confirmAbsent(person, date) {
         if (!window.Modal.el) window.Modal.init();
         window.Modal.setContent(`<div class="sa-dialog"><h2>Mark ${esc(person.name)} absent</h2><p class="sa-muted">Checking today's lessons…</p></div>`);
         window.Modal.show();
-        let customers = [];
-        try {
-            const r = await api(`/api/staff-attendance/absence-impact/${person.person_id}`);
-            customers = r?.customers || [];
-        } catch (_) {}
+        const r = await api(`/api/staff-attendance/absence-impact/${person.person_id}`).catch(() => null);
+        if (!r?.success) {
+            window.Modal.hide();
+            alert(r?.error || "Could not load today's classes. Please try again.");
+            return false;
+        }
+        const customers = r.customers || [];
         return new Promise(resolve => {
             const list = customers.length
                 ? `<ul class="sa-cust-list">${customers.map(c => `<li><strong>${esc(c.name || 'Student #' + c.booking_id)}</strong> — ${c.times.map(fmtTime).join(', ')}</li>`).join('')}</ul>`
-                : '<p class="sa-muted">No lessons booked with this instructor for today.</p>';
+                : '<p class="sa-muted">No classes left today with this instructor.</p>';
+            const classCount = customers.reduce((n, c) => n + c.times.length, 0);
             window.Modal.setContent(`
                 <div class="sa-dialog">
                     <h2>Mark ${esc(person.name)} absent — ${fmtDay(date)}</h2>
-                    <p><strong>Do you want to inform customers?</strong></p>
-                    <p class="sa-muted">${customers.length} customer${customers.length === 1 ? '' : 's'} with a lesson today will get an app notification.</p>
+                    ${customers.length ? `
+                    <p><strong>${classCount} class${classCount === 1 ? '' : 'es'} left today will be cancelled.</strong></p>
+                    <p class="sa-muted">${customers.length} customer${customers.length === 1 ? '' : 's'} will be told by app notification, email and WhatsApp (if set up), and the day is added back to their course.
+                       If another instructor is taking a class, go back and add it at the same time with that instructor in the Schedule first.</p>` : ''}
                     ${list}
                     <div class="sa-dialog-actions">
-                        <button class="btn sa-btn-danger" id="saInformYes" ${customers.length ? '' : 'disabled'}>Yes, inform ${customers.length}</button>
-                        <button class="btn" id="saInformNo">No, just mark absent</button>
-                        <button class="btn sa-btn-ghost" id="saInformCancel">Cancel</button>
+                        <button class="btn sa-btn-danger" id="saAbsentYes">${customers.length ? `Mark absent &amp; cancel ${classCount} class${classCount === 1 ? '' : 'es'}` : 'Mark absent'}</button>
+                        <button class="btn sa-btn-ghost" id="saAbsentNo">Go back</button>
                     </div>
                 </div>`);
             const done = v => { window.Modal.hide(); resolve(v); };
-            document.getElementById('saInformYes').onclick = () => done(true);
-            document.getElementById('saInformNo').onclick = () => done(false);
-            document.getElementById('saInformCancel').onclick = () => done(null);
+            document.getElementById('saAbsentYes').onclick = () => done(true);
+            document.getElementById('saAbsentNo').onclick = () => done(false);
         });
+    }
+
+    // Shown before an absent mark is taken back.
+    const undoNote = p => p.status === 'absent' && p.person_type === 'instructor'
+        ? ' Classes cancelled by this absence that have not started yet will be put back, and the customers told.' : '';
+
+    // What marking / un-marking did to the classes, with who was really reached.
+    function reportClasses(res) {
+        const classes = n => `${n} class${n === 1 ? '' : 'es'}`;
+        const n = res.informed || {};
+        const reach = `Customers reached: ${n.reached || 0} of ${n.students || 0}\n` +
+            `App notification: ${n.pushed || 0} · email: ${n.emailed || 0} · WhatsApp: ${n.whatsapp || 0}` +
+            (n.reached < n.students ? '\n\nPlease call the customers who were not reached.' : '');
+        if (res.cancelled) alert(`${classes(res.cancelled)} cancelled.\n${reach}`);
+        if (res.restored) alert(`${classes(res.restored)} put back.\n${reach}`);
+        if (res.kept) alert(`${classes(res.kept)} stayed cancelled: the time has passed, or the slot was used for another class.`);
     }
 
     // Lock: a marked day can only be changed with the admin password.
@@ -231,21 +250,17 @@
                     let password;
                     if (p.status) {
                         password = await askLockPassword(`Change ${p.name}'s attendance`,
-                            `Already marked ${p.status} for ${fmtDay(r.date)}. Enter the admin password to change it to ${status}.`);
+                            `Already marked ${p.status} for ${fmtDay(r.date)}. Enter the admin password to change it to ${status}.${undoNote(p)}`);
                         if (!password) return;
                     }
-                    let notify = false;
-                    if (status === 'absent' && p.person_type === 'instructor' && isToday && !p.customers_notified_at) {
-                        const ans = await askInformCustomers(p, r.date);
-                        if (ans === null) return;
-                        notify = ans;
-                    }
+                    if (status === 'absent' && p.person_type === 'instructor' && isToday
+                        && !(await confirmAbsent(p, r.date))) return;
                     btn.disabled = true;
                     const res = await api('/api/staff-attendance/mark', 'POST', {
-                        person_type: p.person_type, person_id: p.person_id, date: r.date, status, notify_customers: notify, password,
+                        person_type: p.person_type, person_id: p.person_id, date: r.date, status, password,
                     });
                     if (!res?.success) { btn.disabled = false; return alert(res?.error || 'Could not save'); }
-                    if (notify) alert(res.already_notified ? 'Customers were already informed earlier today.' : `${res.notified} customer${res.notified === 1 ? '' : 's'} informed.`);
+                    reportClasses(res);
                     window.refreshStaffAlarms?.();
                     renderDay();
                 });
@@ -255,10 +270,11 @@
                     e.preventDefault();
                     const p = staff[Number(a.dataset.idx)];
                     const password = await askLockPassword(`Clear ${p.name}'s attendance`,
-                        `Clear the ${p.status} mark for ${fmtDay(r.date)}? Enter the admin password to continue.`);
+                        `Clear the ${p.status} mark for ${fmtDay(r.date)}? Enter the admin password to continue.${undoNote(p)}`);
                     if (!password) return;
                     const res = await api('/api/staff-attendance/mark', 'DELETE', { person_type: p.person_type, person_id: p.person_id, date: r.date, password });
                     if (!res?.success) return alert(res?.error || 'Could not clear');
+                    reportClasses(res);
                     renderDay();
                 });
             });

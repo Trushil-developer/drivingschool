@@ -122,6 +122,10 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     <td>${booking.extended_days || 0}</td>
                 </tr>
                 <tr>
+                    <th>Days Added (school cancelled)</th>
+                    <td>${booking.school_cancelled_days || 0}</td>
+                </tr>
+                <tr>
                     <th>Created At</th>
                     <td>${booking.created_at ? formatDateTime(booking.created_at) : '-'}</td>
                 </tr>
@@ -137,6 +141,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     'hold_from',
                     'resume_from',
                     'extended_days',
+                    'school_cancelled_days',
                     'created_at',
                     'certificate_url',
                     'manually_completed_at',
@@ -439,7 +444,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     <span class="ah-stat ah-stat--total"><strong id="ahTotal">…</strong> Recorded</span>
                     <span class="ah-stat ah-stat--present"><strong id="ahPresent">…</strong> Present</span>
                     <span class="ah-stat ah-stat--absent"><strong id="ahAbsent">…</strong> Absent</span>
-                    <span class="ah-stat" id="ahCancelledStat" style="display:none;"><strong id="ahCancelled">0</strong> Cancelled (car maintenance)</span>
+                    <span class="ah-stat" id="ahCancelledStat" style="display:none;"><strong id="ahCancelled">0</strong> Cancelled by school</span>
                 </div>
                 <div class="ah-body">
                     <table class="ah-table">
@@ -494,8 +499,8 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                 const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
                 const recordedSoFar = recs.filter(r => r.date <= todayStr);
                 const presentCount = recordedSoFar.filter(r => r.present == 1).length;
-                const absentCount  = recordedSoFar.filter(r => r.present == 0 && !isMaintenanceCancel(r)).length;
-                const cancelledCount = recordedSoFar.filter(isMaintenanceCancel).length;
+                const absentCount  = recordedSoFar.filter(r => r.present == 0 && !isSchoolCancel(r)).length;
+                const cancelledCount = recordedSoFar.filter(isSchoolCancel).length;
                 overlay.querySelector('#ahTotal').textContent   = recordedSoFar.length;
                 overlay.querySelector('#ahPresent').textContent = presentCount;
                 overlay.querySelector('#ahAbsent').textContent  = absentCount;
@@ -508,8 +513,8 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     const isAdHoc  = r.source === 'ad_hoc';
                     const badge = isPresent
                         ? `<span class="ah-badge ah-badge--present">Present</span>`
-                        : isMaintenanceCancel(r)
-                            ? `<span class="ah-badge ah-badge--cancelled">Cancelled · car maintenance</span>`
+                        : isSchoolCancel(r)
+                            ? `<span class="ah-badge ah-badge--cancelled">Cancelled · ${SCHOOL_CANCEL_LABEL[r.change_source]}</span>`
                             : `<span class="ah-badge ah-badge--absent">Absent</span>`;
                     const sourceTag = isAdHoc
                         ? `<span style="font-size:10px;color:#7c3aed;background:#ede9fe;padding:1px 5px;border-radius:3px;margin-left:4px;">Ad-hoc</span>`
@@ -570,10 +575,9 @@ import { openSlotPicker } from "./globals/slotPicker.js";
         }
     }
 
-    // The school cancelled this class because the car was in maintenance, so it
-    // isn't an absence.
-    function isMaintenanceCancel(r) {
-        return r.present == 0 && r.change_source === 'car_maintenance';
+    // The school cancelled this class itself, so it isn't an absence.
+    function isSchoolCancel(r) {
+        return r.present == 0 && r.change_source in SCHOOL_CANCEL_LABEL;
     }
 
     function escHtml(v) {
@@ -581,6 +585,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
         return String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
+    const SCHOOL_CANCEL_LABEL = { car_maintenance: 'car maintenance', instructor_absent: 'instructor not available' };
     const TRIP_APPROVAL_LABEL = { approved: 'Approved', pending: 'Pending approval', rejected: 'Rejected' };
 
     // Same format as Trip Logs: "45 min", "1h 5m".
@@ -622,8 +627,8 @@ import { openSlotPicker } from "./globals/slotPicker.js";
             .filter(r => r.date <= todayStr)
             .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
         const present = soFar.filter(r => r.present == 1);
-        const cancelled = soFar.filter(isMaintenanceCancel);
-        const absent = soFar.filter(r => r.present == 0 && !isMaintenanceCancel(r));
+        const cancelled = soFar.filter(isSchoolCancel);
+        const absent = soFar.filter(r => r.present == 0 && !isSchoolCancel(r));
         const totalKm = present.reduce((sum, r) => sum + (r.trip?.km ?? 0), 0);
         const totalMins = present.reduce((sum, r) => sum + (r.trip?.duration_mins ?? 0), 0);
         const withTrip = present.filter(r => r.trip).length;
@@ -631,7 +636,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
         const rowsHtml = soFar.map((r, i) => {
             const t = r.trip;
             const isPresent = r.present == 1;
-            const statusLabel = isPresent ? 'Present' : isMaintenanceCancel(r) ? 'Cancelled (car maintenance)' : 'Absent';
+            const statusLabel = isPresent ? 'Present' : isSchoolCancel(r) ? `Cancelled (${SCHOOL_CANCEL_LABEL[r.change_source]})` : 'Absent';
             return `
                 <tr class="${isPresent ? 'present' : 'absent'}">
                     <td>${i + 1}</td>
@@ -693,7 +698,7 @@ import { openSlotPicker } from "./globals/slotPicker.js";
                     <div>Recorded: <strong>${soFar.length}</strong></div>
                     <div>Present: <strong>${present.length}</strong></div>
                     <div>Absent: <strong>${absent.length}</strong></div>
-                    ${cancelled.length ? `<div>Cancelled (car maintenance): <strong>${cancelled.length}</strong></div>` : ''}
+                    ${cancelled.length ? `<div>Cancelled by school: <strong>${cancelled.length}</strong></div>` : ''}
                     <div>Present days with trip log: <strong>${withTrip}</strong></div>
                     <div>Total driving time: <strong>${fmtMins(totalMins)}</strong></div>
                     <div>Total distance: <strong>${totalKm} km</strong></div>

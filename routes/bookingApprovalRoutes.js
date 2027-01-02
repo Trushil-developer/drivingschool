@@ -82,7 +82,9 @@ router.get("/", requireAdmin, async (req, res, next) => {
       `SELECT id, customer_name, mobile_no, branch, car_name, instructor_name, training_days,
               DATE_FORMAT(starting_from, '%Y-%m-%d') AS starting_from,
               allotted_time, allotted_time2, allotted_time3, allotted_time4,
-              total_fees, advance, created_at, created_by_type
+              total_fees, advance, created_at, created_by_type,
+              (SELECT COUNT(*) FROM booking_instructor_offers o WHERE o.booking_id = bookings.id) AS offers_sent,
+              (SELECT COUNT(*) FROM booking_instructor_offers o WHERE o.booking_id = bookings.id AND o.status = 'Declined') AS offers_declined
        FROM bookings
        WHERE school_id = ? AND attendance_status = 'Unapproved'
        ORDER BY created_at ASC, id ASC`,

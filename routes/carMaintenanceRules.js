@@ -1,13 +1,19 @@
-// Pure rules for "car goes into maintenance → cancel its classes in a time
-// window" (no DB / server imports, so they can be tested on their own). Used by
-// routes/carMaintenance.js.
+// Pure rules for "the school cancels classes in a time window" — a car goes into
+// maintenance or an instructor is absent (no DB / server imports, so they can be
+// tested on their own). Used by routes/classCancellation.js.
 //
 // Dates are 'YYYY-MM-DD' and moments are 'YYYY-MM-DD HH:MM' (IST wall-clock),
 // which compare correctly as plain text — no timezone maths needed.
 
-// schedule_slots_deletions.deleted_by_name for ad-hoc classes cancelled by
-// maintenance. The absence reminder looks these up, so keep it constant.
-export const MAINTENANCE_DELETED_BY = 'Car maintenance';
+// Why the school cancelled a class. The key is attendance.change_source for a
+// regular class; the value is schedule_slots_deletions.deleted_by_name for an
+// ad-hoc one. Both are looked up later, so keep them constant.
+export const SCHOOL_CANCEL_REASONS = {
+  car_maintenance: 'Car maintenance',
+  instructor_absent: 'Instructor absent',
+};
+export const SCHOOL_CANCEL_SOURCES = Object.keys(SCHOOL_CANCEL_REASONS);
+export const SCHOOL_CANCEL_DELETED_BY = Object.values(SCHOOL_CANCEL_REASONS);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const toUtc = s => Date.parse(`${s}T00:00:00Z`);
@@ -48,12 +54,12 @@ export function slotOverlaps(date, time, durationMin, from, until) {
 
 // The days a booking's regular slots run on. Same window as
 // getTodaysActiveSlotOccurrences / getOccupiedTimesForDay in server.js: 30
-// days from the start, or — once past the halfway mark — the sessions still
+// days from the start plus the days the school cancelled, or — once past the halfway mark — the sessions still
 // left plus 3 days from today.
 export function bookingWindow(b, today) {
   const total = Number(b.training_days) || 15;
   const remaining = total - (Number(b.present_days) || 0);
-  const end = remaining < total / 2 ? addDays(today, remaining + 3) : addDays(b.starting_from, 29);
+  const end = remaining < total / 2 ? addDays(today, remaining + 3) : addDays(b.starting_from, 29 + (Number(b.school_cancelled_days) || 0));
   return { start: b.starting_from, end, remaining };
 }
 
