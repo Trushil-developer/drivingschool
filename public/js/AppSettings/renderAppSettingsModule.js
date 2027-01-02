@@ -21,6 +21,22 @@ window.renderAppSettingsModule = async function (tableWrap) {
     const val  = key => sm[key]?.value ?? '';
     const isOn = key => val(key) === 'true';
 
+    // App ads: the first switch turns everything off; the rest pick which ads show.
+    // `on` = value used until the setting has been saved once.
+    const AD_SWITCHES = [
+        { key: 'feature_ads', on: false, icon: '📢', title: 'All Ads (main switch)',
+          desc: 'When OFF, no ads are shown anywhere in the app, whatever the switches below say.' },
+        { key: 'ads_home_banner', on: true, icon: '🏠', title: 'Home Page Banner',
+          desc: 'Small ad at the bottom of the home page for students, instructors and admins.' },
+        { key: 'ads_exam_page_banner', on: true, icon: '📚', title: 'RTO Exam Page Banner',
+          desc: 'Small ad below the Mock Exam and Practice Questions cards.' },
+        { key: 'ads_question_banner', on: true, icon: '📝', title: 'Banner Below Questions',
+          desc: 'Small ad below each question in mock exams and practice.' },
+        { key: 'ads_full_page', on: false, icon: '🖥', title: 'Full-Page Ad After Mock Test',
+          desc: 'Covers the screen after a student finishes a mock test, before their results.' },
+    ];
+    const adIsOn = a => (sm[a.key] ? isOn(a.key) : a.on);
+
     // ── Render layout ───────────────────────────────────────────────────────────
     tableWrap.innerHTML = `
         <div class="as-wrap">
@@ -88,6 +104,23 @@ window.renderAppSettingsModule = async function (tableWrap) {
                         <span class="as-slider"></span>
                     </label>
                 </div>
+            </div>
+
+            <!-- Ads -->
+            <div class="as-section-label" style="margin-top:28px">ADS</div>
+            <div class="as-card">
+                ${AD_SWITCHES.map(a => `
+                <div class="as-item" id="featureRow_${a.key}">
+                    <div class="as-item-icon">${a.icon}</div>
+                    <div class="as-item-info">
+                        <div class="as-item-title">${a.title}</div>
+                        <div class="as-item-desc">${a.desc}</div>
+                    </div>
+                    <label class="as-toggle ${adIsOn(a) ? 'as-toggle--on' : ''}">
+                        <input type="checkbox" id="toggle_${a.key}" ${adIsOn(a) ? 'checked' : ''} ${serverError ? 'disabled' : ''}>
+                        <span class="as-slider"></span>
+                    </label>
+                </div>`).join('')}
             </div>
 
             <!-- Connectivity -->
@@ -202,6 +235,13 @@ window.renderAppSettingsModule = async function (tableWrap) {
         this.closest('label').classList.toggle('as-toggle--on', this.checked);
         await updateSetting('feature_find_driver', this.checked);
     });
+
+    for (const { key } of AD_SWITCHES) {
+        document.getElementById(`toggle_${key}`).addEventListener('change', async function () {
+            this.closest('label').classList.toggle('as-toggle--on', this.checked);
+            await updateSetting(key, this.checked);
+        });
+    }
 
     // ── Wire: Minimum required version (per platform) ───────────────────────────
     function wireMinVersionInput(platform, settingKey) {
