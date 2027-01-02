@@ -816,6 +816,20 @@ CALL ensure_index('vehicle_reminders', 'idx_vr_due', "KEY idx_vr_due (due_date)"
 CALL ensure_constraint('vehicle_reminders', 'fk_vr_booking', "CONSTRAINT fk_vr_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
 CALL ensure_constraint('vehicle_reminders', 'fk_vr_vehicle', "CONSTRAINT fk_vr_vehicle FOREIGN KEY (vehicle_id) REFERENCES student_vehicles (id) ON DELETE CASCADE");
 
+-- "Planning to buy a car in the next 6 months?" (routes/carLeads.js).
+-- share_consent: may a dealer be given their number? NULL = not asked yet.
+CREATE TABLE IF NOT EXISTS car_buying_leads (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('car_buying_leads', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('car_buying_leads', 'booking_id',    "INT NOT NULL");
+CALL ensure_column('car_buying_leads', 'interested',    "TINYINT(1) NOT NULL");
+CALL ensure_column('car_buying_leads', 'share_consent', "TINYINT(1) NULL");
+CALL ensure_column('car_buying_leads', 'answered_at',   "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_index('car_buying_leads', 'uniq_cbl_booking', "UNIQUE KEY uniq_cbl_booking (booking_id)");
+CALL ensure_constraint('car_buying_leads', 'fk_cbl_booking', "CONSTRAINT fk_cbl_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
+
 
 -- =============================================================================
 -- 5. STUDENT ACCOUNTS & ONLINE LEARNER'S-LICENCE EXAM
@@ -1120,6 +1134,8 @@ INSERT IGNORE INTO app_settings (`key`, value, label, description) VALUES
         'Customers can request a hired driver for their own car from the app. Off by default — turn on when ready to launch.'),
     ('feature_vehicle_reminders', 'true', 'My Vehicle Reminders',
         'Students can save their vehicles and get reminders for insurance, PUC, service, licence and EMI dates.'),
+    ('feature_car_leads', 'true', 'Car Buying Question',
+        'Asks students in the app whether they plan to buy a car in the next 6 months. Answers are in Car Leads.'),
     ('feature_ads',           'false', 'All Ads (main switch)',
         'When OFF, no ads are shown anywhere in the mobile app.'),
     ('ads_home_banner',       'true',  'Home Page Banner',

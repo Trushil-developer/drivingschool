@@ -25,7 +25,7 @@ async function istToday() {
 }
 
 // Ids of every booking of the signed-in student.
-async function ownBookingIds(loginBookingId) {
+export async function ownBookingIds(loginBookingId) {
   const [rows] = await dbPool.query(
     `SELECT b.id FROM bookings a
      JOIN bookings b ON b.school_id = a.school_id AND b.customer_name = a.customer_name AND b.mobile_no = a.mobile_no
