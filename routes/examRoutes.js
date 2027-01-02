@@ -50,6 +50,12 @@ router.post("/attempt/start", requireExamUser, async (req, res) => {
         );
 
         if (existing.length) {
+            // An abandoned test left this open: restart its clock, or the
+            // history would show a test that took days.
+            await dbPool.query(
+                `UPDATE exam_attempts SET started_at=NOW(), ip_address=?, user_agent=? WHERE id=?`,
+                [ip, agent, existing[0].id]
+            );
             return res.json({ success: true, attempt_id: existing[0].id, resumed: true });
         }
 
@@ -72,12 +78,17 @@ router.post("/attempt/start", requireExamUser, async (req, res) => {
 ========================= */
 router.post("/attempt/finish", requireExamUser, async (req, res) => {
     const userId = req.session.examUser.id;
-    const { score, total_questions } = req.body;
+    const score = Number(req.body.score);
+    const total_questions = Number(req.body.total_questions);
+
+    if (!Number.isInteger(score) || !Number.isInteger(total_questions) || score < 0 || score > total_questions) {
+        return res.status(400).json({ success: false, error: "Invalid score" });
+    }
 
     try {
         const result = score >= 9 ? "PASS" : "FAIL";
 
-        await dbPool.query(
+        const [saved] = await dbPool.query(
             `UPDATE exam_attempts
              SET score=?, total_questions=?, correct_answers=?, result=?,
                  finished_at=NOW(), status='completed'
@@ -85,6 +96,10 @@ router.post("/attempt/finish", requireExamUser, async (req, res) => {
              ORDER BY id DESC LIMIT 1`,
             [score, total_questions, score, result, userId, req.schoolId]
         );
+
+        // No open attempt means this result is already saved (a retry after a
+        // dropped connection), so don't count it twice.
+        if (!saved.affectedRows) return res.json({ success: true, recorded: false });
 
         await dbPool.query(
             `UPDATE exam_users
@@ -95,7 +110,7 @@ router.post("/attempt/finish", requireExamUser, async (req, res) => {
             [score, result, score, userId, req.schoolId]
         );
 
-        res.json({ success: true });
+        res.json({ success: true, recorded: true });
 
     } catch (err) {
         console.error("FINISH EXAM ERROR:", err);
@@ -114,6 +129,9 @@ router.post("/practice/answer", requireExamUser, async (req, res) => {
         return res.status(400).json({ success: false, error: "Missing fields" });
     }
 
+    // Saved answers are 0-based. The mobile app sends them 1-based.
+    const answerIndex = req.headers["x-app-platform"] ? Number(selected_answer) - 1 : Number(selected_answer);
+
     try {
         await dbPool.query(`
             INSERT INTO practice_progress
@@ -123,7 +141,7 @@ router.post("/practice/answer", requireExamUser, async (req, res) => {
                 selected_answer = VALUES(selected_answer),
                 is_correct = VALUES(is_correct),
                 answered_at = NOW()
-        `, [userId, question_number, category, language, selected_answer, is_correct ? 1 : 0, req.schoolId]);
+        `, [userId, question_number, category, language, answerIndex, is_correct ? 1 : 0, req.schoolId]);
 
         res.json({ success: true });
     } catch (err) {

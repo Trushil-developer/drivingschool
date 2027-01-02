@@ -199,7 +199,8 @@
 /* ==================================================
    RESEND BUTTON
 ================================================== */
-#resendOtpBtn {
+#resendOtpBtn,
+#changeEmailBtn {
     background: #ffffff;
     color: #1a73e8;
     border: 1px solid #1a73e8;
@@ -219,6 +220,19 @@
 #resendOtpBtn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+}
+
+.exam-login-link {
+    display: block;
+    margin-bottom: 16px;
+    text-align: center;
+    text-decoration: none;
+}
+
+.gate-email-error {
+    margin: 6px 0 0;
+    font-size: 13px;
+    color: #b91c1c;
 }
 
 /* ==================================================

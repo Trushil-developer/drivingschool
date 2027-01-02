@@ -1,7 +1,7 @@
 import { initEmailOtp } from "../otp/emailOtp.js";
-import { loadQuestions } from "./loader.js";
+import { fetchQuestions, loadQuestions, translateExam } from "./loader.js";
 import { dom } from "./dom.js";
-import { confirmAnswer, selectAnswer, markCurrentForReview, previousQuestion, nextQuestion, submitExamEarly } from "./actions.js";
+import { confirmAnswer, selectAnswer, markCurrentForReview, previousQuestion, nextQuestion, startAttempt, submitExamEarly } from "./actions.js";
 import { state, resetState } from "./state.js";
 import { stopTimer } from "./timer.js";
 import { renderNavigationLegend } from "./render.js";
@@ -44,12 +44,25 @@ document.addEventListener("DOMContentLoaded", async () => {
         state.language = languageSelect.value;
         localStorage.setItem("examLang", state.language);
 
-        if (state.activeView === "practice") {
-            await loadPracticeCategories();
-        }
-
-        if (state.mode === "mock" && testSection.style.display !== "none") {
-            await loadQuestions();
+        if (testSection.style.display !== "none") {
+            // Results and review stay in the language the test was taken in
+            if (document.getElementById("exam-form").style.display === "none") return;
+            if (!state.questions.length) {
+                // Still loading. A practice category's name is language-specific,
+                // so go back to the list instead of reloading it.
+                if (state.mode === "practice") await openPractice();
+                else { state.runId++; await loadQuestions(); }
+                return;
+            }
+            try {
+                await translateExam();
+                document.getElementById("practiceCategoryLabel").textContent = state.selectedCategory || "";
+            } catch (err) {
+                console.error("Failed to switch language", err);
+                alert("Could not switch language. Please check your internet connection.");
+            }
+        } else if (practiceSection.style.display !== "none") {
+            await openPractice();
         }
     });
 
@@ -120,23 +133,32 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
 
     // Practice
-    practiceMenuBtn.addEventListener("click", async () => {
+    practiceMenuBtn.addEventListener("click", openPractice);
+    document.addEventListener("exam:categories", openPractice);
+    document.addEventListener("exam:practise-again", e => startExam("practice", e.detail, { fresh: true }));
+
+    async function openPractice() {
+        resetForNewExam();
         setActiveSidebar(practiceMenuBtn);
         state.activeView = 'practice';
         hideAllSections();
         practiceSection.style.display = "block";
+        document.getElementById("practicePicker").hidden = false;
+        document.getElementById("practiceCompletePanel").hidden = true;
         await loadPracticeCategories();
-    });
+    }
 
     // Progress Monitor
-    progressMonitorBtn.addEventListener("click", async () => {
+    progressMonitorBtn.addEventListener("click", openProgress);
+
+    async function openProgress() {
+        resetForNewExam(); // also stops a running mock test's timer
         setActiveSidebar(progressMonitorBtn);
         state.activeView = 'progress';
         hideAllSections();
         progressSection.style.display = "block";
-        const progressContent = document.getElementById("progressContent");
-        await renderProgressMonitor(progressContent);
-    });
+        await renderProgressMonitor(document.getElementById("progressContent"));
+    }
 
     // Logout
     document.getElementById("examLogoutBtn").addEventListener("click", async () => {
@@ -149,8 +171,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         // Reset OTP UI
         emailInput.value = "";
         otpController.resetOtp();
-        statusEl.textContent = "";
-        document.getElementById("gate-otp-box").style.display = "none";
         showLogin();
     });
 
@@ -160,36 +180,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         startMockTest();
     });
 
-    document.getElementById("goToPracticeFromDash").addEventListener("click", async () => {
-        setActiveSidebar(practiceMenuBtn);
-        state.activeView = 'practice';
-        hideAllSections();
-        practiceSection.style.display = "block";
-        await loadPracticeCategories();
-    });
+    document.getElementById("goToPracticeFromDash").addEventListener("click", openPractice);
 
-    document.getElementById("goToProgressFromDash").addEventListener("click", async () => {
-        setActiveSidebar(progressMonitorBtn);
-        state.activeView = 'progress';
-        hideAllSections();
-        progressSection.style.display = "block";
-        const progressContent = document.getElementById("progressContent");
-        await renderProgressMonitor(progressContent);
-    });
+    document.getElementById("goToProgressFromDash").addEventListener("click", openProgress);
 
     /* ================= START MOCK TEST ================= */
-    async function startMockTest() {
-        resetForNewExam();
-        // Start attempt on server
-        try {
-            await fetch("/api/exam/attempt/start", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({})
-            });
-        } catch (err) {
-            console.error("Failed to start attempt", err);
-        }
+    function startMockTest() {
+        startAttempt();
         startExam("mock");
     }
 
@@ -234,9 +231,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     async function loadPracticeCategories() {
+        const runId = state.runId;
+        practiceGrid.innerHTML = '<div class="loading-progress">Loading categories...</div>';
         try {
-            const res = await fetch(`/api/questions?lang=${state.language}`);
-            const questions = await res.json();
+            const questions = await fetchQuestions(state.language);
 
             const categoryMap = {};
             questions.forEach(q => {
@@ -260,14 +258,19 @@ document.addEventListener("DOMContentLoaded", async () => {
                 }
             }
 
+            if (runId !== state.runId) return; // moved on meanwhile
             renderPracticeCategories(categoryMap, progressMap);
         } catch (err) {
             console.error("Failed to load categories", err);
+            if (runId !== state.runId) return;
+            practiceGrid.innerHTML = `<div class="error-msg">Could not load the questions. Please check your internet connection.
+                <button type="button" class="nav-action-btn">Try Again</button></div>`;
+            practiceGrid.querySelector("button").addEventListener("click", openPractice);
         }
     }
 
     /* ================= START EXAM ================= */
-    function startExam(mode, category = null) {
+    function startExam(mode, category = null, { fresh = false } = {}) {
         resetForNewExam();
         state.mode = mode;
         state.selectedCategory = category;
@@ -325,8 +328,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (skipBtn) skipBtn.style.display = mode === "mock" ? "inline-flex" : "none";
         if (submitBtn) submitBtn.style.display = mode === "mock" ? "inline-flex" : "none";
 
-        loadQuestions();
-        dom.nextBtn.onclick = confirmAnswer;
+        testSection.scrollIntoView({ block: "start" });
+        loadQuestions({ fresh });
+        dom.nextBtn.onclick = () => confirmAnswer();
     }
 
     /* ================= REVIEW ================= */
@@ -384,20 +388,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     /* ================= BACK TO CATEGORIES (PRACTICE) ================= */
     const backToCatBtn = document.getElementById("backToCategoriesBtn2");
     if (backToCatBtn) {
-        backToCatBtn.addEventListener("click", async () => {
-            resetForNewExam();
-            setActiveSidebar(practiceMenuBtn);
-            state.activeView = 'practice';
-            hideAllSections();
-            practiceSection.style.display = "block";
-            await loadPracticeCategories();
-        });
+        backToCatBtn.addEventListener("click", openPractice);
     }
 
     /* ================= KEYBOARD NAVIGATION ================= */
     document.addEventListener("keydown", (e) => {
         if (testSection.style.display === "none") return;
         if (document.getElementById("exam-form").style.display === "none") return;
+        // Leave browser shortcuts (Ctrl/Cmd+C...) and the language menu alone
+        if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest("select")) return;
 
         switch (e.key) {
             case "1":
@@ -416,14 +415,19 @@ document.addEventListener("DOMContentLoaded", async () => {
                 selectAnswer(2);
                 break;
             case "Enter":
-                if (!dom.nextBtn.disabled) {
+                // Any other focused button handles its own Enter
+                if (e.target.closest("button") && e.target !== dom.nextBtn) return;
+                e.preventDefault(); // or the browser also clicks Confirm
+                if (!e.repeat && !dom.nextBtn.disabled) {
                     confirmAnswer();
                 }
                 break;
             case "ArrowLeft":
+                e.preventDefault(); // or the browser also moves the selected option
                 if (state.mode === "mock") previousQuestion();
                 break;
             case "ArrowRight":
+                e.preventDefault();
                 if (state.mode === "mock") nextQuestion();
                 break;
             case "m":

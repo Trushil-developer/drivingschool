@@ -271,6 +271,7 @@
                                 &mdash; same format, same time limit, same pass criteria.
                             </p>
 
+                            <a href="#loginTitle" class="primary-btn exam-login-link">Log in to start the test</a>
                             <div class="exam-features-grid">
                                 <div class="exam-feature">
                                     <span class="feature-icon">&#128221;</span>
@@ -365,7 +366,7 @@
                         </div>
 
                         <!-- ================= EMAIL VERIFICATION ================= -->
-                        <h2 class="auth-title">Login to Continue</h2>
+                        <h2 class="auth-title" id="loginTitle">Login to Continue</h2>
 
                         <p class="auth-intro">
                             Verify your <b>Email ID</b> to access the theory test platform.
@@ -373,7 +374,8 @@
 
                         <div class="form-row">
                             <label>Email Address <span class="required">*</span></label>
-                            <input type="email" id="gate-email" placeholder="Enter your email" required>
+                            <input type="email" id="gate-email" placeholder="Enter your email" autocomplete="email" required>
+                            <p id="gate-email-error" class="gate-email-error" role="alert"></p>
                         </div>
 
                         <button type="button" id="gate-send-otp" class="primary-btn">
@@ -388,16 +390,17 @@
                             </p>
 
                             <div class="otp-container">
-                                <input class="otp-input" maxlength="1">
-                                <input class="otp-input" maxlength="1">
-                                <input class="otp-input" maxlength="1">
-                                <input class="otp-input" maxlength="1">
+                                <input class="otp-input" inputmode="numeric" autocomplete="one-time-code" aria-label="Digit 1 of the code">
+                                <input class="otp-input" inputmode="numeric" maxlength="1" aria-label="Digit 2 of the code">
+                                <input class="otp-input" inputmode="numeric" maxlength="1" aria-label="Digit 3 of the code">
+                                <input class="otp-input" inputmode="numeric" maxlength="1" aria-label="Digit 4 of the code">
                             </div>
 
                             <div class="otp-footer">
                                 <span id="gate-otp-status"></span>
                                 <span id="otpTimer"></span>
-                                <button id="resendOtpBtn" disabled>Resend</button>
+                                <button type="button" id="resendOtpBtn" disabled>Resend</button>
+                                <button type="button" id="changeEmailBtn">Change email</button>
                             </div>
                         </div>
                     </div>
@@ -430,8 +433,11 @@
 
                 <!-- ================= PRACTICE CATEGORIES ================= -->
                 <section id="practiceSection" style="display:none;">
+                    <div id="practicePicker">
                     <h2 class="practice-title">Practice Categories</h2>
                     <div id="practiceCategoryGrid" class="practice-grid"></div>
+                    </div>
+                    <div id="practiceCompletePanel" hidden></div>
                 </section>
 
                 <!-- ================= PROGRESS MONITOR ================= -->
@@ -586,6 +592,7 @@
 
                             <!-- Detailed Statistics -->
                             <div id="result-stats" class="result-stats"></div>
+                            <div id="result-save-status" class="result-save-status" role="status"></div>
 
                             <div class="ll-footer-message" id="ll-footer-message"></div>
 

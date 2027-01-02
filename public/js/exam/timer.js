@@ -37,10 +37,7 @@ export function startTimer() {
 
         if (state.timeLeft <= 0) {
             stopTimer();
-            if (state.userAnswers[state.currentQuestionIndex] === undefined) {
-                state.userAnswers[state.currentQuestionIndex] = null;
-            }
-            confirmAnswer();
+            confirmAnswer({ timedOut: true });
         }
     }, 1000);
 }
@@ -50,28 +47,4 @@ export function stopTimer() {
         clearInterval(state.timerId);
         state.timerId = null;
     }
-}
-
-export function pauseTimer() {
-    stopTimer();
-}
-
-export function resumeTimer() {
-    if (state.mode !== "mock") return;
-    if (state.timeLeft > 0) {
-        state.timerId = setInterval(() => {
-            state.timeLeft--;
-            if (dom.timerDisplay) {
-                dom.timerDisplay.textContent = state.timeLeft;
-            }
-            if (state.timeLeft <= 0) {
-                stopTimer();
-                confirmAnswer();
-            }
-        }, 1000);
-    }
-}
-
-export function getTimeLeft() {
-    return state.timeLeft;
 }
