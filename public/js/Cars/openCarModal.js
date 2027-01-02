@@ -325,7 +325,7 @@ window.openCarEditModal = function (id, data, tabRenderers, currentTab) {
 // Turning maintenance on asks whether to cancel the car's classes. If yes, the
 // admin picks a From and To date + time, sees exactly which classes fall in
 // that window, and confirms; those classes are cancelled and the students and
-// instructors are notified (routes/carMaintenance.js).
+// instructors are notified (routes/classCancellation.js).
 window.openCarMaintenanceModal = function (car, tabRenderers, currentTab) {
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = n => String(n).padStart(2, '0');

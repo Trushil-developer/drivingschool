@@ -57,7 +57,7 @@ export async function openSlotPicker({ branch, car, startingFrom, durationMinute
                     bEnd.setTime(today.getTime());
                     bEnd.setDate(bEnd.getDate() + remaining + 3);
                 } else {
-                    bEnd.setDate(bStart.getDate() + 29);
+                    bEnd.setDate(bStart.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
                 }
 
                 // Overlapping periods → mark as taken

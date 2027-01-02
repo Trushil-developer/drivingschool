@@ -26,6 +26,15 @@
         }).format(new Date(str));
     }
 
+    // A booking without an instructor is offered to the free ones in the app;
+    // the office can still pick one itself from the booking's edit form.
+    function instructorCell(b) {
+        if (b.instructor_name) return esc(b.instructor_name);
+        if (!b.offers_sent) return 'No free instructor. Choose one in Edit';
+        if (b.offers_declined >= b.offers_sent) return 'All declined. Choose one in Edit';
+        return `Waiting for an instructor to accept (sent to ${b.offers_sent})`;
+    }
+
     async function refreshBadge() {
         try {
             const r = await window.api('/api/booking-approvals/count');
@@ -82,7 +91,7 @@
                                 <td>${esc(b.mobile_no || '-')}</td>
                                 <td>${esc(b.branch || '-')}</td>
                                 <td>${esc(b.car_name || '-')}</td>
-                                <td>${esc(b.instructor_name || '-')}</td>
+                                <td>${instructorCell(b)}</td>
                                 <td>${fmtDate(b.starting_from)}</td>
                                 <td>${[b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4].filter(Boolean).map(fmtTime).join(', ') || '-'}</td>
                                 <td>₹${Number(b.total_fees || 0)}</td>

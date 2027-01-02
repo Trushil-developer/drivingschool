@@ -1,7 +1,7 @@
 import express from 'express';
 import { dbPool } from '../server.js';
 import { requireAdmin, toMySQLDate, maxPastOdometer, logAudit } from '../server.js';
-import { findClassesToCancel, cancelClasses, notifyCancellations, windowTooLong, MAX_WINDOW_DAYS } from './carMaintenance.js';
+import { findClassesToCancel, cancelClasses, notifyCancellations, refreshStatuses, windowTooLong, MAX_WINDOW_DAYS } from './classCancellation.js';
 import { parseMoment } from './carMaintenanceRules.js';
 
 const router = express.Router();
@@ -225,11 +225,11 @@ router.patch('/:id/maintenance', requireAdmin, async (req, res, next) => {
     }
 
     const conn = await dbPool.getConnection();
-    let classes, cancelled;
+    let classes;
     try {
       await conn.beginTransaction();
-      classes = await findClassesToCancel(conn, { schoolId: req.schoolId, carName: car.car_name, ...win });
-      cancelled = await cancelClasses(conn, classes, { schoolId: req.schoolId, actorId, actorType });
+      const found = await findClassesToCancel(conn, { schoolId: req.schoolId, carName: car.car_name, ...win });
+      classes = await cancelClasses(conn, found, { schoolId: req.schoolId, actorId, actorType, reason: 'car_maintenance' });
       await conn.query(
         `UPDATE cars SET maintenance=1, maintenance_from=?, maintenance_until=?, updated_by_id=?, updated_by_type=?
          WHERE id=? AND school_id=?`,
@@ -243,7 +243,9 @@ router.patch('/:id/maintenance', requireAdmin, async (req, res, next) => {
       conn.release();
     }
 
-    const notified = await notifyCancellations(req.schoolId, car.car_name, classes);
+    const cancelled = classes.length;
+    await refreshStatuses(classes);
+    const notified = await notifyCancellations(req.schoolId, classes, { reason: 'car_maintenance', carName: car.car_name });
     await logAudit(req, {
       action: 'car.maintenance_on', entityType: 'car', entityId: car.id,
       details: { car_name: car.car_name, cancel_classes: true, from: win.from, until: win.until, cancelled, notified },

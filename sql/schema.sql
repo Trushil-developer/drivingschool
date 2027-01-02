@@ -384,6 +384,7 @@ CALL ensure_column('staff_daily_status', 'marked_by_type',       "VARCHAR(20) NU
 CALL ensure_column('staff_daily_status', 'marked_at',            "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
 CALL ensure_column('staff_daily_status', 'customers_notified_at', "DATETIME NULL");
 CALL ensure_column('staff_daily_status', 'customers_notified',   "INT NOT NULL DEFAULT 0");
+CALL ensure_column('staff_daily_status', 'cancelled_classes',    "TEXT NULL");  -- JSON: classes this absence cancelled, for undoing it
 CALL ensure_index('staff_daily_status', 'uniq_staff_day', "UNIQUE KEY uniq_staff_day (school_id, person_type, person_id, date)");
 CALL ensure_index('staff_daily_status', 'idx_staff_day_date', "KEY idx_staff_day_date (school_id, date)");
 
@@ -523,7 +524,8 @@ CALL ensure_column('bookings', 'advance',           "DECIMAL(10,2) NULL");
 -- reminders and the apps until an admin approves it (see bill_no below).
 CALL ensure_column('bookings', 'attendance_status', "ENUM('Pending','Active','Completed','Expired','Hold','Unapproved') DEFAULT 'Pending'");
 CALL ensure_column('bookings', 'present_days',      "INT DEFAULT 0");
-CALL ensure_column('bookings', 'extended_days',     "INT DEFAULT 0");
+CALL ensure_column('bookings', 'extended_days',     "INT DEFAULT 0");  -- days on hold
+CALL ensure_column('bookings', 'school_cancelled_days', "INT NOT NULL DEFAULT 0");  -- days the school cancelled; also extend the validity
 CALL ensure_column('bookings', 'hold_status',       "TINYINT DEFAULT 0");
 CALL ensure_column('bookings', 'hold_from',         "DATE NULL");
 CALL ensure_column('bookings', 'resume_from',       "DATE NULL");
@@ -563,8 +565,8 @@ CALL ensure_index('bookings', 'idx_bookings_school_created', "KEY idx_bookings_s
 --   time            'HH:MM' slot key ('' on legacy rows)
 --   change_source   'manual', or set by an approved student cancel/replacement
 --                   so the instructor app shows "Cancelled"/"Rescheduled";
---                   'car_maintenance' = cancelled because the car went into
---                   maintenance (routes/carMaintenance.js)
+--                   'car_maintenance' / 'instructor_absent' = cancelled by the
+--                   school (routes/classCancellation.js)
 CREATE TABLE IF NOT EXISTS attendance (
     id INT NOT NULL AUTO_INCREMENT,
     PRIMARY KEY (id)
@@ -581,7 +583,7 @@ CALL ensure_column('attendance', 'approval_status',   "ENUM('pending','approved'
 CALL ensure_column('attendance', 'approved_by_id',    "INT NULL");
 CALL ensure_column('attendance', 'approved_by_type',  "VARCHAR(20) NULL");
 CALL ensure_column('attendance', 'approved_at',       "DATETIME NULL");
-CALL ensure_column('attendance', 'change_source',     "ENUM('manual','student_cancel','student_replacement','car_maintenance') NOT NULL DEFAULT 'manual'");
+CALL ensure_column('attendance', 'change_source',     "ENUM('manual','student_cancel','student_replacement','car_maintenance','instructor_absent') NOT NULL DEFAULT 'manual'");
 CALL ensure_column('attendance', 'change_request_id', "INT NULL");
 CALL ensure_index('attendance', 'unique_record', "UNIQUE KEY unique_record (booking_id, date, time)");
 CALL ensure_index('attendance', 'idx_attendance_school', "KEY idx_attendance_school (school_id)");
@@ -658,6 +660,23 @@ CALL ensure_column('schedule_change_requests', 'reverted_by_type',           "VA
 CALL ensure_column('schedule_change_requests', 'reverted_at',                "DATETIME NULL");
 CALL ensure_index('schedule_change_requests', 'idx_scr_booking_date', "KEY idx_scr_booking_date (booking_id, occurrence_date)");
 CALL ensure_constraint('schedule_change_requests', 'fk_scr_booking', "CONSTRAINT fk_scr_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
+
+-- A booking made without an instructor, offered to each free instructor of its
+-- branch (routes/instructorOffers.js). The first to accept is written to
+-- bookings.instructor_name; the rest stay Pending but are no longer shown.
+CREATE TABLE IF NOT EXISTS booking_instructor_offers (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('booking_instructor_offers', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('booking_instructor_offers', 'booking_id',    "INT NOT NULL");
+CALL ensure_column('booking_instructor_offers', 'instructor_id', "INT NOT NULL");
+CALL ensure_column('booking_instructor_offers', 'status',        "ENUM('Pending','Accepted','Declined') NOT NULL DEFAULT 'Pending'");
+CALL ensure_column('booking_instructor_offers', 'created_at',    "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_column('booking_instructor_offers', 'responded_at',  "DATETIME NULL");
+CALL ensure_index('booking_instructor_offers', 'uniq_bio_booking_instructor', "UNIQUE KEY uniq_bio_booking_instructor (booking_id, instructor_id)");
+CALL ensure_index('booking_instructor_offers', 'idx_bio_instructor', "KEY idx_bio_instructor (instructor_id, status)");
+CALL ensure_constraint('booking_instructor_offers', 'fk_bio_booking', "CONSTRAINT fk_bio_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
 
 -- A lesson as actually driven, started/ended from the instructor app.
 -- Manager approval marks the student present ('rejected' marks absent).
@@ -1067,6 +1086,16 @@ INSERT IGNORE INTO app_settings (`key`, value, label, description) VALUES
         'Drivers can submit leave requests from the app'),
     ('feature_find_driver',   'false', 'Find a Driver',
         'Customers can request a hired driver for their own car from the app. Off by default — turn on when ready to launch.'),
+    ('feature_ads',           'false', 'All Ads (main switch)',
+        'When OFF, no ads are shown anywhere in the mobile app.'),
+    ('ads_home_banner',       'true',  'Home Page Banner',
+        'Small ad at the bottom of the app home page (needs feature_ads).'),
+    ('ads_exam_page_banner',  'true',  'RTO Exam Page Banner',
+        'Small ad below the Mock Exam and Practice Questions cards (needs feature_ads).'),
+    ('ads_question_banner',   'true',  'Banner Below Questions',
+        'Small ad below each mock exam / practice question (needs feature_ads).'),
+    ('ads_full_page',         'false', 'Full-Page Ad After Mock Test',
+        'Full-screen ad after a finished mock test, before the results (needs feature_ads).'),
     ('wifi_ssid',            '',      'School WiFi SSID',
         'SSID of the school WiFi network; instructors must be connected to this network to clock in/out'),
     ('min_version_android',   '',      'Minimum App Version (Android)',

@@ -355,9 +355,24 @@ export async function sendAbsenceReminderEmail(email, { customerName, lastPresen
   }));
 }
 
-// Sent when an admin puts a car into maintenance and cancels its classes
-// (routes/carMaintenance.js). classes: [{ date: 'DD/MM/YYYY', time: '2:30 PM' }]
-export async function sendClassesCancelledEmail(email, { customerName, classes }) {
+const CANCEL_REASON_EMAIL = {
+  car_maintenance: {
+    subject: "car under maintenance",
+    en: "Your training car is under maintenance",
+    gu: "તમારી ટ્રેનિંગ કાર મેન્ટેનન્સમાં છે",
+  },
+  instructor_absent: {
+    subject: "instructor not available",
+    en: "Your instructor is not available",
+    gu: "તમારા ઇન્સ્ટ્રક્ટર હાજર નથી",
+  },
+};
+
+// Sent when the school cancels classes because of car maintenance or an absent
+// instructor (routes/classCancellation.js). reason: a CANCEL_REASON_EMAIL key;
+// classes: [{ date: 'DD/MM/YYYY', time: '2:30 PM' }]
+export async function sendClassesCancelledEmail(email, { customerName, classes, reason }) {
+  const why = CANCEL_REASON_EMAIL[reason];
   const name = escapeHtml(customerName || "there");
   const list = classes.map(c => `<li>${escapeHtml(c.date)} &middot; ${escapeHtml(c.time)}</li>`).join("");
   const one = classes.length === 1;
@@ -369,21 +384,46 @@ export async function sendClassesCancelledEmail(email, { customerName, classes }
 <tr><td style="background:#1a73e8;padding:16px 20px;text-align:center;"><h1 style="margin:0;font-size:20px;color:#ffffff;">Dwarkesh Motor Driving School</h1></td></tr>
 <tr><td style="padding:24px;color:#333;font-size:15px;line-height:1.6;">
 <p style="margin-top:0;">Hi ${name},</p>
-<p>Your training car is under maintenance, so ${one ? "this class is" : "these classes are"} <b>cancelled</b>:</p>
+<p>${why.en}, so ${one ? "this class is" : "these classes are"} <b>cancelled</b>:</p>
 <ul style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px 12px 32px;margin:0 0 12px;">${list}</ul>
-<p>A cancelled class doesn't use up one of your sessions. Your other classes continue as usual. We're sorry for the trouble.</p>
+<p>A cancelled class doesn't use up one of your sessions, and your course validity is extended by the day you lost. Your other classes continue as usual. We're sorry for the trouble.</p>
 <p>Questions? Call us on <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a>.</p>
 <hr style="border:none;border-top:1px solid #eee;margin:20px 0;">
-<p>તમારી ટ્રેનિંગ કાર મેન્ટેનન્સમાં છે, તેથી નીચેના ક્લાસ <b>રદ</b> કરવામાં આવ્યા છે:</p>
+<p>${why.gu}, તેથી નીચેના ક્લાસ <b>રદ</b> કરવામાં આવ્યા છે:</p>
 <ul style="background:#fff7e6;border-left:4px solid #f5a800;padding:12px 16px 12px 32px;margin:0 0 12px;">${list}</ul>
-<p>રદ થયેલો ક્લાસ તમારા સેશનમાંથી ગણાશે નહીં. તમારા બાકીના ક્લાસ રાબેતા મુજબ ચાલુ રહેશે. અસુવિધા બદલ દિલગીર છીએ.</p>
+<p>રદ થયેલો ક્લાસ તમારા સેશનમાંથી ગણાશે નહીં અને કોર્સની વેલિડિટી તેટલા દિવસ વધારી દેવામાં આવી છે. તમારા બાકીના ક્લાસ રાબેતા મુજબ ચાલુ રહેશે. અસુવિધા બદલ દિલગીર છીએ.</p>
 <p>કોઈ પ્રશ્ન હોય તો અમને <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a> પર ફોન કરો.</p>
 </td></tr></table></td></tr></table></body></html>`;
   return ses.send(new SendEmailCommand({
     Source: "Dwarkesh Motor Driving School <info@dwarkeshdrivingschool.com>",
     Destination: { ToAddresses: [email] },
     Message: {
-      Subject: { Charset: "UTF-8", Data: one ? "Your driving class is cancelled – car under maintenance" : "Your driving classes are cancelled – car under maintenance" },
+      Subject: { Charset: "UTF-8", Data: `Your driving ${one ? "class is" : "classes are"} cancelled – ${why.subject}` },
+      Body: { Html: { Charset: "UTF-8", Data: html } },
+    },
+  }));
+}
+
+// Sent when a cancellation is undone and the classes will run after all.
+export async function sendClassesRestoredEmail(email, { customerName, classes }) {
+  const name = escapeHtml(customerName || "there");
+  const list = classes.map(c => `<li>${escapeHtml(c.date)} &middot; ${escapeHtml(c.time)}</li>`).join("");
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:20px;background:#f4f6f8;font-family:Arial,sans-serif;">
+<div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:10px;padding:24px;color:#333;font-size:15px;line-height:1.6;">
+<p style="margin-top:0;">Hi ${name},</p>
+<p>Good news: this class will run <b>as planned</b>. Please ignore our earlier cancellation message.</p>
+<ul>${list}</ul>
+<hr style="border:none;border-top:1px solid #eee;margin:20px 0;">
+<p>તમારો આ ક્લાસ <b>રાબેતા મુજબ ચાલુ રહેશે</b>. અગાઉ મોકલેલો ક્લાસ રદ થયાનો મેસેજ ધ્યાનમાં ન લેશો.</p>
+<p>Questions? Call us on <a href="tel:+919924116122" style="color:#1a73e8;">+91 9924116122</a>.</p>
+</div></body></html>`;
+  return ses.send(new SendEmailCommand({
+    Source: "Dwarkesh Motor Driving School <info@dwarkeshdrivingschool.com>",
+    Destination: { ToAddresses: [email] },
+    Message: {
+      Subject: { Charset: "UTF-8", Data: "Your driving class is back on" },
       Body: { Html: { Charset: "UTF-8", Data: html } },
     },
   }));

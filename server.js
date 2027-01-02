@@ -42,6 +42,9 @@ import whatsappRoutes from './routes/whatsappRoutes.js';
 import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
 import { runAbsenceReminders } from './routes/absenceReminder.js';
+import instructorOffersRoutes, { offerBookingToInstructors } from './routes/instructorOffers.js';
+import { notifyNewScheduleRequest, notifyScheduleRequestDecided } from './routes/scheduleRequestNotify.js';
+import { SCHOOL_CANCEL_REASONS, SCHOOL_CANCEL_SOURCES, SCHOOL_CANCEL_DELETED_BY } from './routes/carMaintenanceRules.js';
 import lockPasswordRoutes from './routes/lockPasswordRoutes.js';
 import appAuthRoutes from './routes/appAuthRoutes.js';
 import appUsersRoutes, { passwordLoginOn, PASSWORD_LOGIN_KEY } from './routes/appUsersRoutes.js';
@@ -307,7 +310,8 @@ export function computeAttendanceStatus(booking) {
   const hold = Number(booking.hold_status) === 1;
   const presentDays = Number(booking.present_days) || 0;
   const trainingDays = Number(booking.training_days);
-  const extended = Number(booking.extended_days || 0);
+  // Hold days, plus days the school itself cancelled (routes/classCancellation.js).
+  const extended = Number(booking.extended_days || 0) + Number(booking.school_cancelled_days || 0);
 
   const startDate = booking.starting_from ? new Date(booking.starting_from) : null;
   const today = new Date();
@@ -331,7 +335,7 @@ export function computeAttendanceStatus(booking) {
 
 async function fetchBookingMinimal(id) {
   const [rows] = await dbPool.query(
-    `SELECT id, starting_from, training_days, present_days, hold_status, extended_days, manually_completed_at FROM bookings WHERE id = ? LIMIT 1`,
+    `SELECT id, starting_from, training_days, present_days, hold_status, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ? LIMIT 1`,
     [id]
   );
   return rows.length ? rows[0] : null;
@@ -388,21 +392,52 @@ function normalizeSlots(selectedSlots = []) {
 }
 
 
-export async function checkSlotConflicts(schoolId, branch, car, startingFrom, slots, excludeId = null) {
-  if (!branch || !car || !startingFrom) return null;
-  const newSlots = slots.filter(Boolean).map(t => t.substring(0, 5));
-  if (newSlots.length === 0) return null;
+// The first of `slots` ('HH:MM[:SS]') that booking `b` also uses while a course
+// starting on `startingFrom` runs, or null.
+export function slotsClash(b, startingFrom, slots) {
+  if (!b.starting_from) return null;
 
   const myStart = new Date(startingFrom);
   const myEnd   = new Date(myStart);
   myEnd.setDate(myStart.getDate() + 30);
+
+  // Session-based buffer — mirrors the Schedule tab's own logic
+  // (public/js/Schedule/renderScheduleModule.js) so a booking that's
+  // actually finished never blocks a new registration, regardless of
+  // whether attendance_status has been refreshed yet.
+  const totalSessions = Number(b.training_days) || 15;
+  const doneSessions  = Number(b.present_days) || 0;
+  const remaining     = totalSessions - doneSessions;
+  if (remaining <= 0) return null;
+
+  const bStart = new Date(b.starting_from);
+  const bEnd   = new Date(bStart);
+  if (remaining < totalSessions / 2) {
+    const today = new Date();
+    today.setHours(23, 59, 59, 999);
+    bEnd.setTime(today.getTime());
+    bEnd.setDate(bEnd.getDate() + remaining + 3);
+  } else {
+    bEnd.setDate(bStart.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
+  }
+  if (bStart > myEnd || bEnd < myStart) return null;
+
+  const bSlots = [b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4]
+    .filter(Boolean).map(t => t.substring(0, 5));
+  return slots.map(t => t.substring(0, 5)).find(s => bSlots.includes(s)) ?? null;
+}
+
+export async function checkSlotConflicts(schoolId, branch, car, startingFrom, slots, excludeId = null) {
+  if (!branch || !car || !startingFrom) return null;
+  const newSlots = slots.filter(Boolean).map(t => t.substring(0, 5));
+  if (newSlots.length === 0) return null;
 
   const params = [schoolId, branch, car];
   const excludeClause = excludeId ? 'AND id != ?' : '';
   if (excludeId) params.push(excludeId);
 
   const [bookings] = await dbPool.query(`
-    SELECT customer_name, starting_from, training_days, present_days,
+    SELECT customer_name, starting_from, training_days, present_days, school_cancelled_days,
            allotted_time, allotted_time2, allotted_time3, allotted_time4
     FROM bookings
     WHERE school_id = ? AND branch = ? AND car_name = ?
@@ -410,35 +445,8 @@ export async function checkSlotConflicts(schoolId, branch, car, startingFrom, sl
       ${excludeClause}
   `, params);
 
-  const today = new Date();
-  today.setHours(23, 59, 59, 999);
-
   for (const b of bookings) {
-    if (!b.starting_from) continue;
-
-    // Session-based buffer — mirrors the Schedule tab's own logic
-    // (public/js/Schedule/renderScheduleModule.js) so a booking that's
-    // actually finished never blocks a new registration, regardless of
-    // whether attendance_status has been refreshed yet.
-    const totalSessions = Number(b.training_days) || 15;
-    const doneSessions  = Number(b.present_days) || 0;
-    const remaining     = totalSessions - doneSessions;
-    if (remaining <= 0) continue;
-
-    const bStart = new Date(b.starting_from);
-    const bEnd   = new Date(bStart);
-    if (remaining < totalSessions / 2) {
-      bEnd.setTime(today.getTime());
-      bEnd.setDate(bEnd.getDate() + remaining + 3);
-    } else {
-      bEnd.setDate(bStart.getDate() + 29);
-    }
-    if (bStart > myEnd || bEnd < myStart) continue;
-
-    const bSlots = [b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4]
-      .filter(Boolean).map(t => t.substring(0, 5));
-
-    const conflict = newSlots.find(s => bSlots.includes(s));
+    const conflict = slotsClash(b, startingFrom, newSlots);
     if (conflict) {
       const [hh, mm] = conflict.split(':').map(Number);
       const ampm = hh >= 12 ? 'PM' : 'AM';
@@ -819,7 +827,23 @@ app.get('/api/student/sessions', requireExamUser, async (req, res, next) => {
       };
     });
 
-    res.json({ success: true, sessions });
+    // Extra (ad-hoc) classes the school cancelled: their slot is gone, so they're
+    // only in the archive. Kept apart from `sessions`, because older app builds
+    // would take a row there as "no class at all that day".
+    const [cancelledRows] = await dbPool.query(
+      `SELECT d.id, d.booking_id, d.date, d.time, d.deleted_by_name, b.branch,
+              COALESCE(NULLIF(d.instructor_name, ''), b.instructor_name) AS instructor_name,
+              COALESCE(NULLIF(d.car_name, ''), b.car_name) AS car_name
+       FROM schedule_slots_deletions d JOIN bookings b ON b.id = d.booking_id
+       WHERE b.customer_name = ? AND b.mobile_no = ? AND b.school_id = ? AND d.deleted_by_name IN (?)
+       ORDER BY d.date DESC, d.time ASC`,
+      [anchor.customer_name, anchor.mobile_no, req.schoolId, SCHOOL_CANCEL_DELETED_BY]
+    );
+    const cancelled_slots = cancelledRows.map(({ deleted_by_name, ...r }) => ({
+      ...r, change_source: SCHOOL_CANCEL_SOURCES.find(k => SCHOOL_CANCEL_REASONS[k] === deleted_by_name),
+    }));
+
+    res.json({ success: true, sessions, cancelled_slots });
   } catch (err) { next(err); }
 });
 
@@ -1279,7 +1303,9 @@ INSERT INTO bookings (
       .catch(err => console.error('WELCOME WHATSAPP ERROR:', err));
 
     // The instructor is told about the new student only once the booking is
-    // approved (it isn't on their schedule before that).
+    // approved (it isn't on their schedule before that). With no instructor
+    // chosen, the free ones are asked now and the first to accept gets it.
+    if (!data.instructor_name) offerBookingToInstructors(result.insertId);
 
     res.json({ success: true, booking_id: result.insertId, attendance_status: attendanceStatus });
 
@@ -1295,7 +1321,7 @@ app.get('/api/bookings/availability', async (req, res, next) => {
     const excludeId = req.query.exclude_id ? Number(req.query.exclude_id) : null;
     const sql = `
       SELECT
-        branch, car_name, starting_from, training_days, present_days,
+        branch, car_name, starting_from, training_days, present_days, school_cancelled_days,
         allotted_time, allotted_time2, allotted_time3, allotted_time4,
         attendance_status
       FROM bookings
@@ -1350,7 +1376,7 @@ app.get('/api/bookings', requireAdmin, async (req, res, next) => {
       b.occupation, b.ref, b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4, b.duration_minutes, b.starting_from, b.total_fees, b.advance,
       b.car_name, b.instructor_name,
       b.ac_facility, b.pickup_drop, b.has_licence,
-      b.present_days,
+      b.present_days, b.school_cancelled_days,
       b.hold_status, DATE_FORMAT(b.resume_from, '%Y-%m-%d') AS resume_from, b.attendance_status, b.certificate_url,
       b.bill_no, b.bill_branch, b.approved_at,
       b.created_at`;
@@ -1946,7 +1972,7 @@ app.post('/api/attendance/:booking_id', requireAdmin, async (req, res, next) => 
             );
 
             const [bookingRows] = await conn.query(
-                `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+                `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
                 [booking_id]
             );
             if (!bookingRows.length) throw new Error(`Booking ${booking_id} not found`);
@@ -2031,7 +2057,7 @@ app.delete('/api/attendance/:booking_id/:attendance_id', requireAdmin, async (re
         await conn.query(`UPDATE bookings SET present_days = ? WHERE id = ?`, [totalPresent, booking_id]);
 
         const [bookingRows] = await conn.query(
-            `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+            `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
             [booking_id]
         );
         const newStatus = computeAttendanceStatus(bookingRows[0]);
@@ -2156,7 +2182,7 @@ app.post('/api/schedule-slots', requireAdmin, async (req, res, next) => {
     );
 
     const [[bookingRow]] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
       [booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
@@ -2219,7 +2245,7 @@ app.delete('/api/schedule-slots/:id', requireAdmin, async (req, res, next) => {
     );
 
     const [[bookingRow]] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
       [slot.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
@@ -2259,7 +2285,7 @@ app.patch('/api/schedule-slots/:id/present', requireAdmin, async (req, res, next
     await conn.query(`UPDATE bookings SET present_days = ? WHERE id = ?`, [totalPresent, slot.booking_id]);
 
     const [[bookingRow]] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
       [slot.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
@@ -2624,6 +2650,7 @@ app.use('/api/email', emailRoutes);
 app.use('/api/rewards', rewardsRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/booking-approvals', bookingApprovalRoutes);
+app.use('/api/driver/booking-offers', instructorOffersRoutes);
 app.use('/api/staff-attendance', staffAttendanceRoutes);
 app.use('/api/lock-password', lockPasswordRoutes);
 app.use('/api/auth', appAuthRoutes);
@@ -3237,7 +3264,7 @@ export async function getTodaysActiveSlotOccurrences(schoolId) {
   const [bookings] = await dbPool.query(
     `SELECT b.id, b.customer_name, b.instructor_name, TRIM(b.branch) AS branch, b.email,
             b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4,
-            b.starting_from, b.training_days, b.present_days
+            b.starting_from, b.training_days, b.present_days, b.school_cancelled_days
      FROM bookings b
      WHERE b.school_id = ? AND b.attendance_status IN ('Active','Pending')
        AND b.starting_from IS NOT NULL AND b.allotted_time IS NOT NULL AND b.allotted_time != ''`,
@@ -3263,7 +3290,7 @@ export async function getTodaysActiveSlotOccurrences(schoolId) {
       end.setTime(now.getTime());
       end.setDate(end.getDate() + remaining + 3);
     } else {
-      end.setDate(start.getDate() + 29);
+      end.setDate(start.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
     }
     if (today < new Date(ymd(start)) || today > new Date(ymd(end))) return;
 
@@ -3343,7 +3370,7 @@ export async function computeMissingSlots(schoolId, dateFrom, dateTo, instructor
   const [bookings] = await dbPool.query(
     `SELECT b.id, b.customer_name, b.instructor_name, TRIM(b.branch) AS branch, b.car_name,
             b.allotted_time, b.allotted_time2, b.allotted_time3, b.allotted_time4,
-            b.starting_from, b.training_days, b.present_days, i.id AS instructor_id
+            b.starting_from, b.training_days, b.present_days, b.school_cancelled_days, i.id AS instructor_id
      FROM bookings b
      LEFT JOIN instructors i ON i.instructor_name = b.instructor_name AND i.school_id = b.school_id
      WHERE ${conditions.join(' AND ')}`,
@@ -3394,7 +3421,7 @@ export async function computeMissingSlots(schoolId, dateFrom, dateTo, instructor
       end.setTime(now.getTime());
       end.setDate(end.getDate() + remaining + 3);
     } else {
-      end.setDate(start.getDate() + 29);
+      end.setDate(start.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
     }
 
     const winFrom = new Date(Math.max(start.getTime(), new Date(dateFrom).getTime()));
@@ -3757,7 +3784,7 @@ app.patch('/api/admin/trip-logs/:id/approve', requireAdmin, async (req, res, nex
       await mConn.query(`UPDATE bookings SET present_days=? WHERE id=?`, [totalPresent, bookingId]);
 
       const [bookingRows] = await mConn.query(
-        `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id=?`,
+        `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id=?`,
         [bookingId]
       );
       const newStatus = computeAttendanceStatus(bookingRows[0]);
@@ -3849,7 +3876,7 @@ app.patch('/api/admin/trip-logs/:id/approve', requireAdmin, async (req, res, nex
     await conn.query(`UPDATE bookings SET present_days = ? WHERE id = ?`, [totalPresent, trip.booking_id]);
 
     const [bookingRows] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
       [trip.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRows[0]);
@@ -3985,7 +4012,7 @@ app.patch('/api/admin/trip-logs/:id/reject', requireAdmin, async (req, res, next
     await conn.query(`UPDATE bookings SET present_days = ? WHERE id = ?`, [totalPresent, trip.booking_id]);
 
     const [bookingRows] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?`,
       [trip.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRows[0]);
@@ -4248,7 +4275,7 @@ app.post('/api/driver/schedule-slots', requireAdmin, async (req, res, next) => {
       [Number(attSum.total) + Number(adhocSum.total), booking_id]
     );
     const [[bookingRow]] = await conn.query(
-      'SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id = ?',
+      'SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id = ?',
       [booking_id]
     );
     await conn.query(
@@ -4526,7 +4553,7 @@ async function getOccupiedTimesForDay(db, { schoolId, branch, carName, date, exc
   const occupied = new Set();
 
   const [bookings] = await db.query(
-    `SELECT starting_from, training_days, present_days, allotted_time, allotted_time2, allotted_time3, allotted_time4
+    `SELECT starting_from, training_days, present_days, school_cancelled_days, allotted_time, allotted_time2, allotted_time3, allotted_time4
      FROM bookings
      WHERE school_id = ? AND branch = ? AND car_name = ? AND attendance_status IN ('Active','Pending') AND id != ?`,
     [schoolId, branch, carName, excludeBookingId]
@@ -4548,7 +4575,7 @@ async function getOccupiedTimesForDay(db, { schoolId, branch, carName, date, exc
       end.setTime(today.getTime());
       end.setDate(end.getDate() + remaining + 3);
     } else {
-      end.setDate(start.getDate() + 29);
+      end.setDate(start.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
     }
 
     if (targetTime < start.getTime() || targetTime > end.getTime()) continue;
@@ -4619,6 +4646,7 @@ app.post('/api/student/schedule-requests', requireExamUser, async (req, res, nex
       [booking_id, email, request_type, occurrence_date, originalTime, newTime, reason?.trim() || null, req.schoolId]
     );
     res.json({ success: true, id: result.insertId });
+    notifyNewScheduleRequest(result.insertId);
   } catch (err) { next(err); }
 });
 
@@ -4657,19 +4685,41 @@ app.get('/api/student/day-availability', requireExamUser, async (req, res, next)
   } catch (err) { next(err); }
 });
 
-// Admin: list schedule-change requests
+// Schedule-change requests are answered by the office (admin / manager) or by
+// the class's own instructor, whoever is first. Returns null for the office,
+// else the signed-in instructor's name, which the booking has to match.
+async function requestInstructorScope(req) {
+  if (['admin', 'manager'].includes(req.session.adminRole)) return null;
+  const [[inst]] = await dbPool.query(
+    `SELECT instructor_name FROM instructors WHERE id = ? AND school_id = ? AND is_active = 1`,
+    [req.session.adminId, req.schoolId]
+  );
+  return (inst?.instructor_name || '').trim();
+}
+
+// Admin: list schedule-change requests. An instructor gets only their own
+// students' requests, from today on.
 app.get('/api/admin/schedule-requests', requireAdmin, async (req, res, next) => {
   const { status } = req.query;
   try {
     const conditions = ['b.school_id = ?'];
     const params = [req.schoolId];
     if (status) { conditions.push('scr.status = ?'); params.push(status); }
+    const instructor = await requestInstructorScope(req);
+    if (instructor !== null) {
+      conditions.push(`TRIM(b.instructor_name) = ? AND ? <> '' AND scr.occurrence_date >= ?`);
+      params.push(instructor, instructor, toMySQLDate(new Date()));
+    }
     const [rows] = await dbPool.query(
       `SELECT scr.id, scr.booking_id, scr.request_type, DATE_FORMAT(scr.occurrence_date, '%Y-%m-%d') AS occurrence_date,
               scr.original_time, scr.new_time, scr.reason, scr.status, scr.admin_note, scr.created_at,
-              b.customer_name, b.branch, b.car_name, b.instructor_name
+              b.customer_name, b.branch, b.car_name, b.instructor_name,
+              scr.updated_by_type AS decided_by_type,
+              CASE WHEN scr.updated_by_type = 'admin' THEN COALESCE(a.full_name, a.username) ELSE i.instructor_name END AS decided_by
        FROM schedule_change_requests scr
        JOIN bookings b ON b.id = scr.booking_id
+       LEFT JOIN admins a ON a.id = scr.updated_by_id AND scr.updated_by_type = 'admin'
+       LEFT JOIN instructors i ON i.id = scr.updated_by_id AND scr.updated_by_type <> 'admin'
        WHERE ${conditions.join(' AND ')}
        ORDER BY scr.created_at DESC LIMIT 200`,
       params
@@ -4681,7 +4731,8 @@ app.get('/api/admin/schedule-requests', requireAdmin, async (req, res, next) => 
   }
 });
 
-// Admin: approve or reject a schedule-change request
+// Admin or the class's instructor: approve or reject a schedule-change request.
+// Only a Pending one can be answered, so the first answer wins.
 app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, next) => {
   const { id } = req.params;
   const { status, admin_note } = req.body;
@@ -4689,17 +4740,27 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
     return res.json({ success: false, error: 'Status must be Approved or Rejected' });
   }
   const adminId = req.session.adminId;
-  const adminType = req.session.adminRole || 'admin';
+  const adminType = req.session.adminRole || 'instructor';
+
+  let instructor;
+  try {
+    instructor = await requestInstructorScope(req);
+  } catch (err) { return next(err); }
+  const byInstructor = instructor !== null;
 
   if (status === 'Rejected') {
     try {
       const [result] = await dbPool.query(
-        `UPDATE schedule_change_requests SET status='Rejected', admin_note=?, updated_by_id=?, updated_by_type=?
-         WHERE id=? AND school_id=? AND status='Pending'`,
-        [admin_note || null, adminId, adminType, id, req.schoolId]
+        `UPDATE schedule_change_requests scr JOIN bookings b ON b.id = scr.booking_id
+         SET scr.status='Rejected', scr.admin_note=?, scr.updated_by_id=?, scr.updated_by_type=?
+         WHERE scr.id=? AND scr.school_id=? AND scr.status='Pending'
+           ${byInstructor ? `AND TRIM(b.instructor_name) = ? AND ? <> ''` : ''}`,
+        [admin_note || null, adminId, adminType, id, req.schoolId, ...(byInstructor ? [instructor, instructor] : [])]
       );
       if (!result.affectedRows) return res.json({ success: false, error: 'Request not found or already processed' });
-      return res.json({ success: true });
+      res.json({ success: true });
+      notifyScheduleRequestDecided(id, status, { byInstructor });
+      return;
     } catch (err) { return next(err); }
   }
 
@@ -4712,8 +4773,9 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
     const [[reqRow]] = await conn.query(
       `SELECT scr.*, b.branch, b.car_name, b.instructor_name
        FROM schedule_change_requests scr JOIN bookings b ON b.id = scr.booking_id
-       WHERE scr.id = ? AND scr.school_id = ? AND scr.status = 'Pending' FOR UPDATE`,
-      [id, req.schoolId]
+       WHERE scr.id = ? AND scr.school_id = ? AND scr.status = 'Pending'
+         ${byInstructor ? `AND TRIM(b.instructor_name) = ? AND ? <> ''` : ''} FOR UPDATE`,
+      [id, req.schoolId, ...(byInstructor ? [instructor, instructor] : [])]
     );
     if (!reqRow) { await conn.rollback(); return res.json({ success: false, error: 'Request not found or already processed' }); }
 
@@ -4759,7 +4821,7 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
     await conn.query(`UPDATE bookings SET present_days=? WHERE id=?`, [totalPresent, reqRow.booking_id]);
 
     const [[bookingRow]] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id=?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id=?`,
       [reqRow.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);
@@ -4773,6 +4835,7 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
 
     await conn.commit();
     res.json({ success: true, attendance_status: newStatus });
+    notifyScheduleRequestDecided(id, status, { byInstructor });
   } catch (err) {
     await conn.rollback().catch(() => {});
     console.error('SCHEDULE REQUEST APPROVE ERROR:', err);
@@ -4789,6 +4852,9 @@ app.patch('/api/admin/schedule-requests/:id', requireAdmin, async (req, res, nex
 // itself moves to a distinct 'Reverted' status rather than back to 'Pending',
 // so the history stays visible instead of looking like a fresh request.
 app.patch('/api/admin/schedule-requests/:id/revert', requireAdmin, async (req, res, next) => {
+  if (!['admin', 'manager'].includes(req.session.adminRole)) {
+    return res.status(403).json({ success: false, error: 'Only an admin or manager can revert a request' });
+  }
   const { id } = req.params;
   const adminId = req.session.adminId;
   const adminType = req.session.adminRole || 'admin';
@@ -4817,7 +4883,7 @@ app.patch('/api/admin/schedule-requests/:id/revert', requireAdmin, async (req, r
     await conn.query(`UPDATE bookings SET present_days=? WHERE id=?`, [totalPresent, reqRow.booking_id]);
 
     const [[bookingRow]] = await conn.query(
-      `SELECT present_days, training_days, hold_status, starting_from, extended_days, manually_completed_at FROM bookings WHERE id=?`,
+      `SELECT present_days, training_days, hold_status, starting_from, extended_days, school_cancelled_days, manually_completed_at FROM bookings WHERE id=?`,
       [reqRow.booking_id]
     );
     const newStatus = computeAttendanceStatus(bookingRow);

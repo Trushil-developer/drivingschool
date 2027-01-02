@@ -9,15 +9,22 @@
 //     its end passes by 10 minutes and they're still clocked in — admins and
 //     the branch managers get a push alarm (runStaffAttendanceAlarms, cron).
 //     Instructors with no duty times set fall back to a 07:15 clock-in alarm.
-//   * Marking an instructor absent for today can inform that instructor's
-//     customers with a lesson today (app push notification).
+//   * Marking an instructor absent for today cancels the classes they still have
+//     today and tells those customers (push, email, WhatsApp). A class already
+//     given to another instructor isn't theirs, so it goes ahead. Undoing the
+//     mark brings back the classes that haven't started (classCancellation.js).
 import express from "express";
 import {
-  dbPool, requireAdmin, logAudit, getTodaysActiveSlotOccurrences, claimNotificationOnce,
+  dbPool, requireAdmin, logAudit, claimNotificationOnce,
 } from "../server.js";
 import { sendPushToPerson } from "../public/service/pushNotification.service.js";
 import { toMin, hhmm, isYmd, alarmsFor } from "./staffAttendanceRules.js";
 import { verifyLockPassword } from "./lockPassword.js";
+import {
+  findClassesToCancel, cancelClasses, restoreClasses, toCancelRecord, refreshStatuses,
+  notifyCancellations, notifyRestored,
+} from "./classCancellation.js";
+import { addDays } from "./carMaintenanceRules.js";
 
 const router = express.Router();
 
@@ -28,9 +35,10 @@ const canMark = req => ["admin", "manager"].includes(req.session?.adminRole);
 // "Now" from the DB, which runs in IST — Node's clock may be UTC.
 async function istNow() {
   const [[r]] = await dbPool.query(
-    `SELECT DATE_FORMAT(NOW(), '%Y-%m-%d') AS d, DATE_FORMAT(NOW(), '%H:%i') AS t, DAYOFWEEK(NOW()) AS dow`
+    `SELECT DATE_FORMAT(NOW(), '%Y-%m-%d') AS d, DATE_FORMAT(NOW(), '%H:%i') AS t,
+            DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s') AS ts, DAYOFWEEK(NOW()) AS dow`
   );
-  return { date: r.d, minutes: toMin(r.t), isSunday: Number(r.dow) === 1 };
+  return { date: r.d, moment: `${r.d} ${r.t}`, timestamp: r.ts, minutes: toMin(r.t), isSunday: Number(r.dow) === 1 };
 }
 
 // Everyone on the register: instructors + managers (instructors table) and
@@ -169,17 +177,59 @@ export async function runStaffAttendanceAlarms() {
   }
 }
 
-// Today's lessons of an instructor, one entry per student.
-async function todaysCustomersOf(schoolId, instructorName) {
-  const target = (instructorName || "").trim().toLowerCase();
-  if (!target) return [];
-  const occ = await getTodaysActiveSlotOccurrences(schoolId);
+// Classes an instructor still has today: not finished, started or marked, and
+// not covered by another instructor.
+const remainingClassesOf = (db, schoolId, instructorName, now) => findClassesToCancel(db, {
+  schoolId, instructorName, from: now.moment, until: `${addDays(now.date, 1)} 00:00`, today: now.date,
+});
+
+// One entry per student, for the confirm dialog.
+function customersOf(classes) {
   const byBooking = new Map();
-  occ.filter(o => (o.instructorName || "").trim().toLowerCase() === target).forEach(o => {
-    if (!byBooking.has(o.bookingId)) byBooking.set(o.bookingId, { booking_id: o.bookingId, name: o.studentName, times: [] });
-    byBooking.get(o.bookingId).times.push(o.time);
-  });
+  for (const c of classes) {
+    if (!byBooking.has(c.bookingId)) byBooking.set(c.bookingId, { booking_id: c.bookingId, name: c.customerName, times: [] });
+    byBooking.get(c.bookingId).times.push(c.time);
+  }
   return [...byBooking.values()].map(c => ({ ...c, times: [...new Set(c.times)].sort() }));
+}
+
+const parseRecords = raw => { try { return JSON.parse(raw || "[]") || []; } catch { return []; } };
+
+// Runs `work(conn)` in a transaction and returns its result.
+async function inTransaction(work) {
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const result = await work(conn);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+const KEY_SQL = "school_id = ? AND person_type = ? AND person_id = ? AND date = ?";
+
+// Brings back what marking this person absent had cancelled. Locks the row.
+async function undoCancellations(conn, schoolId, personType, personId, date, now) {
+  const [[row]] = await conn.query(`SELECT cancelled_classes FROM staff_daily_status WHERE ${KEY_SQL} FOR UPDATE`,
+    [schoolId, personType, personId, date]);
+  const records = parseRecords(row?.cancelled_classes);
+  if (!records.length) return { restored: [], kept: [] };
+  return restoreClasses(conn, records, { schoolId, reason: "instructor_absent", now: now.moment });
+}
+
+// After the undo has committed: statuses, customer messages, audit. Returns
+// the part of the response that tells the office what happened.
+async function finishUndo(req, personType, personId, date, { restored, kept }) {
+  if (!restored.length && !kept.length) return { restored: 0, kept: 0 };
+  await refreshStatuses([...restored, ...kept]);
+  const informed = await notifyRestored(req.schoolId, restored);
+  await logAudit(req, { action: "staff_attendance.classes_restored", entityType: personType, entityId: personId, details: { date, restored: restored.length, kept: kept.length, informed } });
+  return { restored: restored.length, kept: kept.length, informed };
 }
 
 /* ───────────────────────── Routes ───────────────────────── */
@@ -224,7 +274,7 @@ router.get("/alarms", requireAdmin, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// Who would be informed if this instructor were marked absent today.
+// Whose classes would be cancelled if this instructor were marked absent now.
 router.get("/absence-impact/:personId", requireAdmin, async (req, res, next) => {
   try {
     const [[inst]] = await dbPool.query(
@@ -232,15 +282,18 @@ router.get("/absence-impact/:personId", requireAdmin, async (req, res, next) => 
       [req.params.personId, req.schoolId]
     );
     if (!inst) return res.json({ success: true, customers: [] });
-    res.json({ success: true, customers: await todaysCustomersOf(req.schoolId, inst.instructor_name) });
+    res.json({ success: true, customers: customersOf(await remainingClassesOf(dbPool, req.schoolId, inst.instructor_name, await istNow())) });
   } catch (err) { next(err); }
 });
 
-// Mark present / absent (optionally informing today's customers).
+// Mark present / absent. An instructor marked absent for today has their
+// remaining classes cancelled and the customers told, always: older app builds
+// send notify_customers=false for "No, just mark absent", but a class that
+// isn't happening must not stay on the customer's schedule. Changing absent to
+// present undoes it.
 router.post("/mark", requireAdmin, async (req, res, next) => {
   if (!canMark(req)) return res.status(403).json({ success: false, error: "Only an admin or manager can mark attendance" });
   const { person_type, person_id, status, note } = req.body || {};
-  const notify = !!req.body?.notify_customers;
   try {
     const now = await istNow();
     const date = isYmd(req.body?.date) ? req.body.date : now.date;
@@ -269,50 +322,55 @@ router.post("/mark", requireAdmin, async (req, res, next) => {
       }
     }
 
-    await dbPool.query(
-      `INSERT INTO staff_daily_status (school_id, person_type, person_id, person_name, date, status, note, marked_by_id, marked_by_type, marked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-       ON DUPLICATE KEY UPDATE status = VALUES(status), note = VALUES(note), person_name = VALUES(person_name),
-         marked_by_id = VALUES(marked_by_id), marked_by_type = VALUES(marked_by_type), marked_at = NOW()`,
-      [req.schoolId, person_type, person.id, person.name, date, status, (note || "").trim().slice(0, 255) || null,
-       req.session.adminId, req.session.adminRole]
-    );
-    await logAudit(req, { action: `staff_attendance.${status}`, entityType: person_type, entityId: person.id, details: { date, notify_customers: notify } });
+    const cancelling = status === "absent" && person_type === "instructor" && date === now.date;
+    const key = [req.schoolId, person_type, person.id, date];
+    const { cancelled, undone } = await inTransaction(async conn => {
+      await conn.query(
+        `INSERT INTO staff_daily_status (school_id, person_type, person_id, person_name, date, status, note, marked_by_id, marked_by_type, marked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+         ON DUPLICATE KEY UPDATE status = VALUES(status), note = VALUES(note), person_name = VALUES(person_name),
+           marked_by_id = VALUES(marked_by_id), marked_by_type = VALUES(marked_by_type), marked_at = NOW()`,
+        [req.schoolId, person_type, person.id, person.name, date, status, (note || "").trim().slice(0, 255) || null,
+         req.session.adminId, req.session.adminRole]
+      );
+      if (status === "present") {
+        const undone = await undoCancellations(conn, req.schoolId, person_type, person.id, date, now);
+        await conn.query(
+          `UPDATE staff_daily_status SET cancelled_classes = NULL, customers_notified = 0, customers_notified_at = NULL WHERE ${KEY_SQL}`, key
+        );
+        return { cancelled: [], undone };
+      }
+      if (!cancelling) return { cancelled: [], undone: null };
+      const cancelled = await cancelClasses(conn, await remainingClassesOf(conn, req.schoolId, person.name, now), {
+        schoolId: req.schoolId, actorId: req.session.adminId, actorType: req.session.adminRole, reason: "instructor_absent",
+      });
+      if (cancelled.length) {
+        const [[row]] = await conn.query(`SELECT cancelled_classes FROM staff_daily_status WHERE ${KEY_SQL}`, key);
+        const records = [...parseRecords(row?.cancelled_classes), ...cancelled.map(c => toCancelRecord(c, now.timestamp))];
+        await conn.query(`UPDATE staff_daily_status SET cancelled_classes = ? WHERE ${KEY_SQL}`, [JSON.stringify(records), ...key]);
+      }
+      return { cancelled, undone: null };
+    });
+    await logAudit(req, { action: `staff_attendance.${status}`, entityType: person_type, entityId: person.id, details: { date, cancelled: cancelled.length } });
 
-    let notified = 0;
-    if (status === "absent" && notify && person_type === "instructor" && date === now.date) {
-      const [[row]] = await dbPool.query(
-        `SELECT customers_notified_at FROM staff_daily_status WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
-        [req.schoolId, person_type, person.id, date]
-      );
-      if (row?.customers_notified_at) {
-        return res.json({ success: true, notified: 0, already_notified: true });
-      }
-      const customers = await todaysCustomersOf(req.schoolId, person.name);
-      for (const c of customers) {
-        const times = c.times.map(t => {
-          const [h, m] = t.split(":").map(Number);
-          return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
-        }).join(", ");
-        await sendPushToPerson("student", c.booking_id, {
-          title: "Today's lesson update",
-          body: `Your instructor ${person.name} is not available today, so your ${times} lesson won't run as scheduled. The school will contact you to reschedule.`,
-          data: { screen: "Home", reason: "instructor_absent" },
-        }).catch(err => console.error("[ABSENT] student push failed", c.booking_id, err.message));
-        notified++;
-      }
-      await dbPool.query(
-        `UPDATE staff_daily_status SET customers_notified_at = NOW(), customers_notified = ?
-         WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
-        [notified, req.schoolId, person_type, person.id, date]
-      );
-      await logAudit(req, { action: "staff_attendance.customers_informed", entityType: person_type, entityId: person.id, details: { date, notified } });
+    if (undone) {
+      return res.json({ success: true, notified: 0, cancelled: 0, ...await finishUndo(req, person_type, person.id, date, undone) });
     }
-    res.json({ success: true, notified });
+    if (!cancelled.length) return res.json({ success: true, notified: 0, cancelled: 0 });
+
+    await refreshStatuses(cancelled);
+    const informed = await notifyCancellations(req.schoolId, cancelled, { reason: "instructor_absent" });
+    await dbPool.query(
+      `UPDATE staff_daily_status SET customers_notified_at = NOW(), customers_notified = customers_notified + ? WHERE ${KEY_SQL}`,
+      [informed.reached, ...key]
+    );
+    await logAudit(req, { action: "staff_attendance.customers_informed", entityType: person_type, entityId: person.id, details: { date, ...informed } });
+    // `notified` = customers a message really reached (what older apps show).
+    res.json({ success: true, notified: informed.reached, cancelled: cancelled.length, informed });
   } catch (err) { next(err); }
 });
 
-// Undo a mark (back to "not marked").
+// Undo a mark, bringing back any classes it cancelled (back to "not marked").
 router.delete("/mark", requireAdmin, async (req, res, next) => {
   if (!canMark(req)) return res.status(403).json({ success: false, error: "Only an admin or manager can change attendance" });
   const { person_type, person_id, date } = req.body || {};
@@ -325,12 +383,14 @@ router.delete("/mark", requireAdmin, async (req, res, next) => {
         error: pw.missing ? "Enter the admin password to clear a marked attendance." : pw.error,
       });
     }
-    await dbPool.query(
-      `DELETE FROM staff_daily_status WHERE school_id = ? AND person_type = ? AND person_id = ? AND date = ?`,
-      [req.schoolId, person_type, person_id, date]
-    );
+    const now = await istNow();
+    const undone = await inTransaction(async conn => {
+      const result = await undoCancellations(conn, req.schoolId, person_type, person_id, date, now);
+      await conn.query(`DELETE FROM staff_daily_status WHERE ${KEY_SQL}`, [req.schoolId, person_type, person_id, date]);
+      return result;
+    });
     await logAudit(req, { action: "staff_attendance.clear", entityType: person_type, entityId: person_id, details: { date } });
-    res.json({ success: true });
+    res.json({ success: true, ...await finishUndo(req, person_type, person_id, date, undone) });
   } catch (err) { next(err); }
 });
 

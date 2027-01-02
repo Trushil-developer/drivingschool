@@ -396,7 +396,7 @@ window.renderScheduleModule = function(tableWrap) {
                             end.setTime(today.getTime());
                             end.setDate(end.getDate() + remaining + 3);
                         } else {
-                            end.setDate(start.getDate() + 29);
+                            end.setDate(start.getDate() + 29 + (Number(b.school_cancelled_days) || 0));
                         }
 
                         const sel = currentDate.getTime();
@@ -463,7 +463,7 @@ window.renderScheduleModule = function(tableWrap) {
 
                         slots.forEach(s => {
                             const key = s.substring(0, 5); // HH:MM
-                            bookedSlots[car][key] = {
+                            const entry = {
                                 customer: label,
                                 rowspan: 1,
                                 instructor_name: b.instructor_name || "N/A",
@@ -471,8 +471,29 @@ window.renderScheduleModule = function(tableWrap) {
                                 mobile_no: b.mobile_no || '',
                                 ad_hoc: false,
                                 completed: !!b.completed,
-                                noShowDays: noShowStreak[b.id] || 0
+                                noShowDays: noShowStreak[b.id] || 0,
+                                starting_from: b.starting_from
                             };
+                            // Two running courses on the same car+time (one got extra days
+                            // for classes the school cancelled, and the next student had
+                            // already booked the slot): show the one that started later and
+                            // flag the other, so neither disappears without a trace.
+                            const other = bookedSlots[car][key];
+                            if (other && !other.completed && !entry.completed) {
+                                const isOff = e => {
+                                    const day = attendanceMap[e.booking_id]?.[dateStr];
+                                    return (day?.[key] ?? day?.[''] ?? null) === 0;
+                                };
+                                const entryFirst = isOff(other) !== isOff(entry)
+                                    ? isOff(other)
+                                    : new Date(entry.starting_from) > new Date(other.starting_from);
+                                const [shown, hidden] = entryFirst ? [entry, other] : [other, entry];
+                                shown.replacedCustomer = hidden.customer.split(' (')[0];
+                                shown.collision = !isOff(hidden);
+                                bookedSlots[car][key] = shown;
+                                return;
+                            }
+                            bookedSlots[car][key] = entry;
                         });
                     });
 
