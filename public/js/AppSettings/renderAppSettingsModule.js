@@ -115,6 +115,17 @@ window.renderAppSettingsModule = async function (tableWrap) {
                         <span class="as-slider"></span>
                     </label>
                 </div>
+                <div class="as-item" id="featureRow_car_leads">
+                    <div class="as-item-icon">🚘</div>
+                    <div class="as-item-info">
+                        <div class="as-item-title">Car Buying Question</div>
+                        <div class="as-item-desc">Asks students in the app: "Planning to buy a car in the next 6 months?" Answers are in <strong>Car Leads</strong>. When OFF, nobody is asked.</div>
+                    </div>
+                    <label class="as-toggle ${isOn('feature_car_leads') ? 'as-toggle--on' : ''}">
+                        <input type="checkbox" id="toggle_feature_car_leads" ${isOn('feature_car_leads') ? 'checked' : ''} ${serverError ? 'disabled' : ''}>
+                        <span class="as-slider"></span>
+                    </label>
+                </div>
             </div>
 
             <!-- Ads -->
@@ -250,6 +261,11 @@ window.renderAppSettingsModule = async function (tableWrap) {
     document.getElementById('toggle_feature_vehicle_reminders').addEventListener('change', async function () {
         this.closest('label').classList.toggle('as-toggle--on', this.checked);
         await updateSetting('feature_vehicle_reminders', this.checked);
+    });
+
+    document.getElementById('toggle_feature_car_leads').addEventListener('change', async function () {
+        this.closest('label').classList.toggle('as-toggle--on', this.checked);
+        await updateSetting('feature_car_leads', this.checked);
     });
 
     for (const { key } of AD_SWITCHES) {

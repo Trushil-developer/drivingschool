@@ -43,6 +43,7 @@ import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
 import { runAbsenceReminders } from './routes/absenceReminder.js';
 import vehicleRemindersRoutes, { runVehicleReminders, deleteVehicleData } from './routes/vehicleReminders.js';
+import { studentCarLeads, adminCarLeads, deleteCarLead } from './routes/carLeads.js';
 import instructorOffersRoutes, { offerBookingToInstructors } from './routes/instructorOffers.js';
 import { notifyNewScheduleRequest, notifyScheduleRequestDecided } from './routes/scheduleRequestNotify.js';
 import { SCHOOL_CANCEL_REASONS, SCHOOL_CANCEL_SOURCES, SCHOOL_CANCEL_DELETED_BY } from './routes/carMaintenanceRules.js';
@@ -2663,6 +2664,8 @@ app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/booking-approvals', bookingApprovalRoutes);
 app.use('/api/driver/booking-offers', instructorOffersRoutes);
 app.use('/api/student/my-vehicle', vehicleRemindersRoutes);
+app.use('/api/student/car-lead', studentCarLeads);
+app.use('/api/admin/car-leads', adminCarLeads);
 app.use('/api/staff-attendance', staffAttendanceRoutes);
 app.use('/api/lock-password', lockPasswordRoutes);
 app.use('/api/auth', appAuthRoutes);
@@ -4464,7 +4467,10 @@ app.post('/api/student/delete-account', async (req, res, next) => {
     // Only when the email is one student's own; many bookings share a made-up one.
     const owner = await resolveEmailOwner(normalizeEmail(email));
     if (owner.kind === 'student') {
-      for (const b of owner.bookings) await deleteVehicleData(b.id);
+      for (const b of owner.bookings) {
+        await deleteVehicleData(b.id);
+        await deleteCarLead(b.id);
+      }
     }
     await dbPool.query(`DELETE FROM exam_users WHERE email = ?`, [email]);
     res.json({ success: true });

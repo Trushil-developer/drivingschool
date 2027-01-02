@@ -160,7 +160,8 @@ window.CommonReady = (async () => {
         ratings: 'admin.html?tab=ratings',
         inbox: 'admin.html?tab=inbox',
         scheduleRequests: 'admin.html?tab=scheduleRequests',
-        driverHire: 'admin.html?tab=driverHire'
+        driverHire: 'admin.html?tab=driverHire',
+        carLeads: 'admin.html?tab=carLeads'
     };
 
     sidebarItems.forEach(li => {

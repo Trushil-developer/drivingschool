@@ -23,6 +23,7 @@ import { dbPool, logAudit } from "../server.js";
 import { generateOTP } from "../public/utils/otpUtils.js";
 import { sendOtpEmail, sendAppOtpEmail } from "../public/service/sesEmail.service.js";
 import { deleteVehicleData } from "./vehicleReminders.js";
+import { deleteCarLead } from "./carLeads.js";
 import { normalizeEmail, isValidEmail, isPlaceholderEmail, resolveEmailOwner, BLOCKED_MESSAGES } from "./emailIdentity.js";
 
 const router = express.Router();
@@ -321,6 +322,7 @@ router.post("/delete-account", async (req, res, next) => {
     const eu = req.session?.examUser;
     if (!eu) return fail(res, "Not logged in", {}, 401);
     await deleteVehicleData(eu.login_booking_id);
+    await deleteCarLead(eu.login_booking_id);
     await dbPool.query(
       `UPDATE exam_users
        SET email = CONCAT('deleted-', id, '-', UNIX_TIMESTAMP(), '@deleted.local'),

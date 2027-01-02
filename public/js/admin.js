@@ -557,6 +557,18 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
                 hideLoading();
             }
         },
+        carLeads: async () => {
+            showLoading();
+            try {
+                if (typeof window.renderCarLeadsModule !== "function") {
+                    tableWrap.innerHTML = '<div class="error">Car Leads module not loaded</div>';
+                    return;
+                }
+                await window.renderCarLeadsModule(tableWrap);
+            } finally {
+                hideLoading();
+            }
+        },
         whatsapp: async () => {
             showLoading();
             try {
@@ -587,7 +599,7 @@ import { renderExamsModule } from "./Exams/renderExamsModule.js";
             }
         }
 
-        if (tab === 'schedule' || tab === 'enquiries' || tab === 'dashboard' || tab == 'cms' || tab === 'exams' || tab === 'expenses' || tab === 'tripLogs' || tab === 'appSettings' || tab === 'complaints' || tab === 'ratings' || tab === 'inbox' || tab === 'scheduleRequests' || tab === 'driverHire' || tab === 'whatsapp') {
+        if (tab === 'schedule' || tab === 'enquiries' || tab === 'dashboard' || tab == 'cms' || tab === 'exams' || tab === 'expenses' || tab === 'tripLogs' || tab === 'appSettings' || tab === 'complaints' || tab === 'ratings' || tab === 'inbox' || tab === 'scheduleRequests' || tab === 'driverHire' || tab === 'carLeads' || tab === 'whatsapp') {
             searchInput?.classList.add('hidden');
             addBtn?.classList.add('hidden');
         } else if (tab === 'trainingDays' || tab === 'courses' || tab === 'packages') {
