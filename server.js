@@ -42,13 +42,14 @@ import whatsappRoutes from './routes/whatsappRoutes.js';
 import bookingApprovalRoutes from './routes/bookingApprovalRoutes.js';
 import staffAttendanceRoutes, { runStaffAttendanceAlarms } from './routes/staffAttendanceRoutes.js';
 import { runAbsenceReminders } from './routes/absenceReminder.js';
+import vehicleRemindersRoutes, { runVehicleReminders, deleteVehicleData } from './routes/vehicleReminders.js';
 import instructorOffersRoutes, { offerBookingToInstructors } from './routes/instructorOffers.js';
 import { notifyNewScheduleRequest, notifyScheduleRequestDecided } from './routes/scheduleRequestNotify.js';
 import { SCHOOL_CANCEL_REASONS, SCHOOL_CANCEL_SOURCES, SCHOOL_CANCEL_DELETED_BY } from './routes/carMaintenanceRules.js';
 import lockPasswordRoutes from './routes/lockPasswordRoutes.js';
 import appAuthRoutes from './routes/appAuthRoutes.js';
 import appUsersRoutes, { passwordLoginOn, PASSWORD_LOGIN_KEY } from './routes/appUsersRoutes.js';
-import { staffEmailError } from './routes/emailIdentity.js';
+import { staffEmailError, resolveEmailOwner, normalizeEmail } from './routes/emailIdentity.js';
 import { notifyBookingCreated, notifyLessonReminder, runCampaign } from './public/service/whatsapp.service.js';
 
 dotenv.config();
@@ -2525,6 +2526,16 @@ cron.schedule('0 20 * * 1-6', async () => {
   }
 }, { timezone: "Asia/Kolkata" });
 
+// "My Vehicle" reminders (insurance, PUC, …), every day at 10 am. The 11 am and
+// noon runs only send what an earlier one missed.
+cron.schedule('0 10-12 * * *', async () => {
+  try {
+    await runVehicleReminders();
+  } catch (err) {
+    console.error('[CRON] Vehicle reminder job failed:', err.message);
+  }
+}, { timezone: "Asia/Kolkata" });
+
 // Scheduled WhatsApp campaigns — starts any whose time has come. Also resumes
 // one left 'sending' by a restart (runCampaign skips numbers already sent).
 let whatsappCampaignTickRunning = false;
@@ -2651,6 +2662,7 @@ app.use('/api/rewards', rewardsRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/booking-approvals', bookingApprovalRoutes);
 app.use('/api/driver/booking-offers', instructorOffersRoutes);
+app.use('/api/student/my-vehicle', vehicleRemindersRoutes);
 app.use('/api/staff-attendance', staffAttendanceRoutes);
 app.use('/api/lock-password', lockPasswordRoutes);
 app.use('/api/auth', appAuthRoutes);
@@ -3058,7 +3070,7 @@ app.get('/api/driver-status-by-name', async (req, res, next) => {
 
 // Reads a boolean feature flag from app_settings. Missing row => `fallback`
 // (features default ON so a not-yet-seeded flag doesn't hide working UI).
-async function isAppFeatureEnabled(key, fallback = true) {
+export async function isAppFeatureEnabled(key, fallback = true) {
   try {
     const [[row]] = await dbPool.query('SELECT value FROM app_settings WHERE `key` = ?', [key]);
     if (!row) return fallback;
@@ -4449,6 +4461,11 @@ app.post('/api/student/delete-account', async (req, res, next) => {
     );
     if (!rows.length) return res.json({ success: false, message: 'Invalid or expired code.' });
     await dbPool.query(`UPDATE email_otps SET verified = 1 WHERE id = ?`, [rows[0].id]);
+    // Only when the email is one student's own; many bookings share a made-up one.
+    const owner = await resolveEmailOwner(normalizeEmail(email));
+    if (owner.kind === 'student') {
+      for (const b of owner.bookings) await deleteVehicleData(b.id);
+    }
     await dbPool.query(`DELETE FROM exam_users WHERE email = ?`, [email]);
     res.json({ success: true });
   } catch (err) { next(err); }
