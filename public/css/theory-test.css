@@ -785,6 +785,24 @@ body {
     color: #6b7280;
 }
 
+.practice-complete-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 12px;
+}
+
+.practice-complete-actions .primary-btn {
+    width: auto;
+    margin-top: 0;
+}
+
+.result-save-status {
+    text-align: center;
+    color: #b91c1c;
+    font-size: 14px;
+}
+
 /* ==================================================
    REVIEW ENHANCEMENTS
 ================================================== */
@@ -932,7 +950,44 @@ body {
     .question-nav-section {
         width: 100%;
         position: static;
+    }
+
+    /* Phones: question first, with the timer always in sight above it */
+    .candidate-left {
+        display: none;
+    }
+
+    .candidate-bar {
+        position: sticky;
+        top: 0;
+        z-index: 5;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        padding: 8px 12px;
+        margin-bottom: 12px;
+    }
+
+    .candidate-center,
+    .candidate-right {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        margin: 0;
+    }
+
+    .exam-question-area {
+        width: 100%;
         order: -1;
+    }
+
+    #testSection {
+        scroll-margin-top: 8px;
+    }
+
+    .question-box,
+    #result-section {
+        scroll-margin-top: 70px;
     }
 
     .question-nav-panel {

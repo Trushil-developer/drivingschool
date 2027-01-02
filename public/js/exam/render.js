@@ -1,7 +1,34 @@
 // js/exam/render.js
-import { state, isMarkedForReview } from "./state.js";
+import { state, isMarkedForReview, liveScore } from "./state.js";
 import { dom } from "./dom.js";
 import { selectAnswer, goToQuestion } from "./actions.js";
+
+// On phones the buttons sit below the options, so the next question would
+// otherwise start above the top of the screen.
+function keepQuestionInView() {
+    const box = document.querySelector(".question-box");
+    if (box.getBoundingClientRect().top < 0) box.scrollIntoView({ block: "start" });
+}
+
+export function updateLiveScore() {
+    if (dom.liveScoreEl) dom.liveScoreEl.textContent = liveScore().toFixed(1);
+}
+
+export function renderLoading() {
+    dom.nextBtn.disabled = true;
+    dom.optionsList.innerHTML = "";
+    dom.questionText.textContent = "Loading questions…";
+    updateNavigationPanel();
+    updateProgressBar();
+}
+
+export function renderLoadError(onRetry) {
+    dom.questionText.innerHTML = `
+        <span>Could not load the questions. Please check your internet connection.</span>
+        <button type="button" id="retryLoadBtn" class="nav-action-btn">Try Again</button>
+    `;
+    document.getElementById("retryLoadBtn").addEventListener("click", onRetry);
+}
 
 export function renderQuestion() {
     const q = state.questions[state.currentQuestionIndex];
@@ -37,6 +64,7 @@ export function renderQuestion() {
     // Question text — if the sign image fails to load (missing file on the
     // server), swap in a visible placeholder instead of leaving a blank/broken
     // image icon, so a missing asset doesn't look like the question is broken.
+    keepQuestionInView();
     dom.questionText.innerHTML = `
         ${q.image ? `<img src="${q.image}" alt="Theory test question illustration" class="question-image" onerror="this.replaceWith(Object.assign(document.createElement('div'), { className: 'question-image-missing', textContent: 'Sign image unavailable — please answer from the question text.' }))">` : ""}
         <span>${q.question}</span>

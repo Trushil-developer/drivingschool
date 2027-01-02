@@ -1,3 +1,5 @@
+const RESEND_WAIT_SECS = 30;
+
 export function initEmailOtp({
     emailInput,
     sendBtn,
@@ -7,152 +9,195 @@ export function initEmailOtp({
     DEV_MODE = false
 }) {
     let verified = false;
-    let lockedEmail = null;
+    let verifying = false;
+    let resendTimer = null;
 
+    const inputs = Array.from(otpInputs);
     const otpBox = document.getElementById("gate-otp-box");
+    const otpTarget = document.getElementById("otpTarget");
     const otpTimerEl = document.getElementById("otpTimer");
     const resendBtn = document.getElementById("resendOtpBtn");
+    const changeEmailBtn = document.getElementById("changeEmailBtn");
+    const emailErrorEl = document.getElementById("gate-email-error");
 
     /* =====================================
-       RESET
+       RESET (back to typing an email)
     ===================================== */
     function resetOtp() {
         verified = false;
-        lockedEmail = null;
+        clearInterval(resendTimer);
         statusEl.textContent = "";
+        emailErrorEl.textContent = "";
         emailInput.readOnly = false;
-
-        otpInputs.forEach(i => (i.value = ""));
+        sendBtn.disabled = false;
+        sendBtn.textContent = "Send Verification Code";
+        clearCode();
         otpBox.style.display = "none";
     }
 
-    /* =====================================
-       SHOW OTP UI
-    ===================================== */
-    function showOtpBox() {
-        otpBox.style.display = "block";
-        otpInputs.forEach(i => (i.value = ""));
-        otpInputs[0].focus();
+    function clearCode() {
+        inputs.forEach(i => (i.value = ""));
+    }
 
-        if (resendBtn) resendBtn.style.display = "none";
-        if (otpTimerEl) otpTimerEl.style.display = "none";
+    function startResendCountdown() {
+        let left = RESEND_WAIT_SECS;
+        clearInterval(resendTimer);
+        resendBtn.disabled = true;
+        otpTimerEl.textContent = `Resend in ${left}s`;
+        resendTimer = setInterval(() => {
+            left--;
+            otpTimerEl.textContent = left > 0 ? `Resend in ${left}s` : "";
+            if (left <= 0) {
+                clearInterval(resendTimer);
+                resendBtn.disabled = false;
+            }
+        }, 1000);
     }
 
     /* =====================================
        SEND OTP
     ===================================== */
-    async function sendOtp(e) {
-        e?.preventDefault();
-
-        const email = emailInput.value.trim();
-
-        if (!/^\S+@\S+\.\S+$/.test(email)) {
-            alert("Enter valid email");
-            return;
-        }
-
-        lockedEmail = email;
-        emailInput.readOnly = true;
-
-        showOtpBox();
-
-        if (DEV_MODE) {
-            statusEl.textContent = "DEV MODE: Enter any 4 digits";
-            return;
-        }
-
-        sendBtn.disabled = true;
-        sendBtn.textContent = "OTP Sent";
-
+    // Returns an error message, or null once the code is on its way.
+    async function requestCode(email) {
+        if (DEV_MODE) return null;
         try {
             const res = await fetch("/api/enquiries/send-email-otp", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ email })
             });
-
             const data = await res.json();
-            if (!data.success) {
-                throw new Error(data.message || "OTP send failed");
-            }
-
+            return data.success ? null : data.message || "Could not send the code. Please try again.";
         } catch (err) {
             console.error(err);
-            alert("Failed to send OTP");
-            sendBtn.disabled = false;
-            sendBtn.textContent = "Send Verification Code";
+            return "Could not send the code. Please check your internet connection and try again.";
         }
+    }
+
+    async function sendOtp() {
+        if (sendBtn.disabled) return;
+        const email = emailInput.value.trim();
+        emailErrorEl.textContent = "";
+
+        if (!/^\S+@\S+\.\S+$/.test(email)) {
+            emailErrorEl.textContent = "Please enter a valid email address.";
+            emailInput.focus();
+            return;
+        }
+
+        emailInput.readOnly = true;
+        sendBtn.disabled = true;
+        sendBtn.textContent = "Sending...";
+
+        const error = await requestCode(email);
+        if (error) {
+            resetOtp();
+            emailErrorEl.textContent = error;
+            return;
+        }
+
+        sendBtn.textContent = "Code Sent";
+        otpTarget.textContent = email;
+        statusEl.textContent = DEV_MODE ? "DEV MODE: Enter any 4 digits" : "";
+        otpBox.style.display = "block";
+        clearCode();
+        inputs[0].focus();
+        startResendCountdown();
+    }
+
+    async function resendOtp() {
+        resendBtn.disabled = true;
+        statusEl.textContent = "Sending a new code...";
+        const error = await requestCode(emailInput.value.trim());
+        statusEl.textContent = error || "New code sent. Please use the latest one.";
+        if (!error) {
+            clearCode();
+            inputs[0].focus();
+        }
+        startResendCountdown();
     }
 
     /* =====================================
        VERIFY OTP
     ===================================== */
     async function verifyOtp() {
-        if (verified) return;
+        if (verified || verifying) return;
 
-        const otp = Array.from(otpInputs).map(i => i.value).join("");
-        if (otp.length !== 4) return;
+        const otp = inputs.map(i => i.value).join("");
+        if (otp.length !== inputs.length) return;
 
         const email = emailInput.value.trim();
-
-        if (DEV_MODE) {
-            verified = true;
-            statusEl.textContent = "Email verified ✅";
-            onVerified(email);
-            return;
-        }
+        verifying = true;
+        statusEl.textContent = "Checking...";
 
         try {
-            const res = await fetch("/api/enquiries/verify-email-otp", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ email, otp })
-            });
-
-            const data = await res.json();
-            console.log("Server response:", data);
+            let data = { success: true };
+            if (!DEV_MODE) {
+                const res = await fetch("/api/enquiries/verify-email-otp", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ email, otp })
+                });
+                data = await res.json();
+            }
 
             if (data.success) {
                 verified = true;
                 statusEl.textContent = "Email verified ✅";
                 onVerified(email);
             } else {
-                statusEl.textContent = `OTP failed ❌: ${data.message || "Unknown reason"}`;
-                otpInputs.forEach(i => (i.value = ""));
-                otpInputs[0].focus();
+                statusEl.textContent = "That code is wrong or has expired. Please try again.";
+                clearCode();
+                inputs[0].focus();
             }
-
         } catch (err) {
-            alert("OTP verification failed");
+            console.error(err);
+            statusEl.textContent = "Could not check the code. Please check your internet connection and try again.";
+            clearCode();
+            inputs[0].focus();
+        } finally {
+            verifying = false;
         }
     }
 
     /* =====================================
-       EVENTS (IMPORTANT FIXES)
+       EVENTS
     ===================================== */
-
-    // Prevent form submit on Send
     sendBtn.addEventListener("click", sendOtp);
+    resendBtn.addEventListener("click", resendOtp);
+    changeEmailBtn.addEventListener("click", () => {
+        resetOtp();
+        emailInput.focus();
+    });
+    emailInput.addEventListener("keydown", e => {
+        if (e.key === "Enter") sendOtp();
+    });
 
-    otpInputs.forEach((input, index) => {
+    // Spread typed, pasted or auto-filled digits over the boxes
+    function fillFrom(index, text) {
+        const digits = text.replace(/\D/g, "").slice(0, inputs.length - index);
+        inputs[index].value = "";
+        [...digits].forEach((d, i) => (inputs[index + i].value = d));
+        if (digits) inputs[Math.min(index + digits.length, inputs.length - 1)].focus();
+        verifyOtp();
+    }
 
-        // 🔒 CRITICAL: stop form submit + reload
-        input.addEventListener("keydown", e => {
-            if (e.key === "Enter") {
-                e.preventDefault();
-            }
+    inputs.forEach((input, index) => {
+        input.addEventListener("input", () => fillFrom(index, input.value));
+
+        input.addEventListener("paste", e => {
+            e.preventDefault();
+            fillFrom(index, e.clipboardData.getData("text"));
         });
 
-        input.addEventListener("input", e => {
-            e.preventDefault();
+        input.addEventListener("focus", () => input.select());
 
-            input.value = input.value.replace(/\D/g, "");
-
-            if (input.value && otpInputs[index + 1]) {
-                otpInputs[index + 1].focus();
+        input.addEventListener("keydown", e => {
+            if (e.key === "Backspace" && !input.value && index > 0) {
+                e.preventDefault();
+                inputs[index - 1].value = "";
+                inputs[index - 1].focus();
             }
-
-            verifyOtp();
         });
     });
 

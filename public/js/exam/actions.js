@@ -1,11 +1,13 @@
 // js/exam/actions.js
-import { state, toggleMarkForReview } from "./state.js";
+import { state, toggleMarkForReview, finalScore, isUnanswered, PASS_MARK } from "./state.js";
 import { dom } from "./dom.js";
-import { renderQuestion, updateNavigationPanel, updateMarkForReviewBtn, updateProgressBar } from "./render.js";
+import { renderQuestion, updateLiveScore, updateNavigationPanel, updateMarkForReviewBtn, updateProgressBar } from "./render.js";
 import { startTimer, stopTimer } from "./timer.js";
 
 /* ================= SELECT ANSWER ================= */
 export function selectAnswer(index) {
+    if (!state.questions[state.currentQuestionIndex]) return; // still loading
+
     // Block if already answered in practice mode
     if (
         state.mode === "practice" &&
@@ -73,6 +75,9 @@ export function selectAnswer(index) {
     }
 
     /* ========= MOCK MODE ========= */
+    // A changed answer has to be confirmed again before the live score shows it
+    state.confirmed[state.currentQuestionIndex] = false;
+    updateLiveScore();
     dom.nextBtn.disabled = false;
     updateProgressBar();
     updateNavigationPanel();
@@ -117,70 +122,113 @@ export function markCurrentForReview() {
 }
 
 /* ================= CONFIRM ANSWER ================= */
-export function confirmAnswer() {
-    if (state.mode === "practice") {
-        state.currentQuestionIndex++;
+export function confirmAnswer({ timedOut = false } = {}) {
+    if (!state.questions.length) return;
 
-        if (state.currentQuestionIndex < state.questions.length) {
-            renderQuestion();
-        } else {
+    if (state.mode === "practice") {
+        // After the last question, go back for any that were jumped over
+        const next = state.currentQuestionIndex + 1 < state.questions.length
+            ? state.currentQuestionIndex + 1
+            : state.userAnswers.findIndex(isUnanswered);
+
+        if (next === -1) {
             showPracticeComplete();
+        } else {
+            state.currentQuestionIndex = next;
+            renderQuestion();
         }
         return;
     }
 
-    stopTimer();
+    state.confirmed[state.currentQuestionIndex] = true;
+    updateLiveScore();
 
-    const q = state.questions[state.currentQuestionIndex];
-    const selected = state.userAnswers[state.currentQuestionIndex];
-
-    if (selected === q.answer) {
-        state.score += 1;
-        if (dom.liveScoreEl) dom.liveScoreEl.textContent = state.score.toFixed(1);
+    if (state.currentQuestionIndex + 1 < state.questions.length) {
+        goToQuestion(state.currentQuestionIndex + 1);
+        return;
     }
 
-    state.currentQuestionIndex++;
-
-    if (state.currentQuestionIndex < state.questions.length) {
-        renderQuestion();
-        startTimer();
-    } else {
-        finishExam();
+    // Last question: don't end the test over skipped ones without asking
+    const firstSkipped = state.userAnswers.findIndex(isUnanswered);
+    if (!timedOut && firstSkipped !== -1 && !confirmSubmit()) {
+        goToQuestion(firstSkipped);
+        return;
     }
+    finishExam();
+}
+
+function confirmSubmit() {
+    const unanswered = state.userAnswers.filter(isUnanswered).length;
+    return window.confirm(unanswered > 0
+        ? `You have ${unanswered} unanswered question(s). Are you sure you want to submit?`
+        : "Are you sure you want to submit the exam?");
 }
 
 /* ================= SUBMIT EXAM EARLY ================= */
 export function submitExamEarly() {
-    const unanswered = state.userAnswers.filter(a => a === null || a === undefined).length;
+    if (!state.questions.length) return;
+    if (confirmSubmit()) finishExam();
+}
 
-    if (unanswered > 0) {
-        const confirm = window.confirm(
-            `You have ${unanswered} unanswered question(s). Are you sure you want to submit?`
-        );
-        if (!confirm) return;
-    } else {
-        const confirm = window.confirm("Are you sure you want to submit the exam?");
-        if (!confirm) return;
-    }
+/* ================= SAVE ATTEMPT ================= */
+// Start and finish calls run strictly one after another: the server closes
+// whichever attempt is open, so they must never overlap.
+let attemptQueue = Promise.resolve();
+let attemptOpen = false;
 
-    // Score remaining questions that weren't confirmed yet
-    // confirmAnswer() already scored questions before currentQuestionIndex
-    for (let i = state.currentQuestionIndex; i < state.questions.length; i++) {
-        if (state.userAnswers[i] === state.questions[i].answer) {
-            state.score += 1;
-        }
-    }
+async function postAttempt(action, body = {}) {
+    const res = await fetch(`/api/exam/attempt/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(`Attempt ${action} failed (${res.status})`);
+}
 
-    stopTimer();
-    finishExam();
+async function openAttempt() {
+    await postAttempt("start");
+    attemptOpen = true;
+}
+
+export function startAttempt() {
+    attemptQueue = attemptQueue
+        .then(openAttempt)
+        .catch(err => console.error("Failed to start attempt", err)); // retried on finish
+}
+
+function saveResult(score, total) {
+    const runId = state.runId;
+    const box = document.getElementById("result-save-status");
+    box.innerHTML = "";
+
+    const attempt = async () => {
+        if (!attemptOpen) await openAttempt();
+        await postAttempt("finish", { score, total_questions: total });
+        attemptOpen = false;
+    };
+
+    attemptQueue = attemptQueue.then(attempt)
+        .catch(() => new Promise(r => setTimeout(r, 1500)).then(attempt))
+        .catch(err => {
+            console.error("Failed to save result", err);
+            if (runId !== state.runId) return;
+            box.innerHTML = `
+                <p>Your result could not be saved to your progress.</p>
+                <button type="button" id="retrySaveBtn" class="nav-action-btn">Save Again</button>
+            `;
+            document.getElementById("retrySaveBtn")
+                .addEventListener("click", () => saveResult(score, total));
+        });
 }
 
 /* ================= FINISH EXAM ================= */
-async function finishExam() {
+function finishExam() {
+    stopTimer();
     state.examEndTime = new Date();
 
     document.getElementById("exam-form").style.display = "none";
     document.getElementById("result-section").hidden = false;
+    document.getElementById("result-section").scrollIntoView({ block: "start" });
     document.getElementById("rtoHeader").style.display = "none";
     document.getElementById("candidateBar").style.display = "none";
 
@@ -188,12 +236,12 @@ async function finishExam() {
     const navSection = document.getElementById("questionNavSection");
     if (navSection) navSection.style.display = "none";
 
-    const score = state.score;
+    const score = finalScore();
     const total = state.questions.length;
-    const passed = score >= 9;
+    const passed = score >= PASS_MARK;
 
     // Calculate statistics
-    const answered = state.userAnswers.filter(a => a !== null && a !== undefined).length;
+    const answered = state.userAnswers.filter(a => !isUnanswered(a)).length;
     const unanswered = total - answered;
     const incorrect = answered - score;
     const accuracy = answered > 0 ? Math.round((score / answered) * 100) : 0;
@@ -221,7 +269,7 @@ async function finishExam() {
 
     document.getElementById("ll-footer-message").textContent =
         passed
-            ? "Learner License Generated successfully for this application"
+            ? "Great work! This was a practice test — you are ready for the real test at the RTO."
             : "Please reattempt the test after preparation";
 
     // Render detailed stats
@@ -251,49 +299,27 @@ async function finishExam() {
                 </div>
                 <div class="result-stat">
                     <span class="stat-label">Pass Mark</span>
-                    <span class="stat-value">9/15</span>
+                    <span class="stat-value">${PASS_MARK}/${total}</span>
                 </div>
             </div>
         `;
     }
 
-    if (state.mode === "practice") return;
-
-    try {
-        await fetch("/api/exam/attempt/finish", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                score,
-                total_questions: total
-            })
-        });
-    } catch (err) {
-        console.error(err);
-    }
+    saveResult(score, total);
 }
 
 function showPracticeComplete() {
-    document.getElementById("exam-form").style.display = "none";
-
-    // Hide navigation panel
-    const navSection = document.getElementById("questionNavSection");
-    if (navSection) navSection.style.display = "none";
-
-    const practiceSection = document.getElementById("practiceSection");
-    const testSection = document.getElementById("testSection");
-
-    testSection.style.display = "none";
-    practiceSection.style.display = "block";
-
-    // Calculate stats
     const total = state.questions.length;
-    let correct = 0;
-    state.questions.forEach((q, i) => {
-        if (state.userAnswers[i] === q.answer) correct++;
-    });
+    const correct = finalScore();
+    const category = state.selectedCategory;
 
-    practiceSection.innerHTML = `
+    document.getElementById("testSection").style.display = "none";
+    document.getElementById("practiceSection").style.display = "block";
+    document.getElementById("practicePicker").hidden = true;
+
+    const panel = document.getElementById("practiceCompletePanel");
+    panel.hidden = false;
+    panel.innerHTML = `
         <div class="practice-complete">
             <div class="complete-icon">✅</div>
             <h2 class="practice-title">Practice Completed!</h2>
@@ -314,17 +340,17 @@ function showPracticeComplete() {
                 </div>
             </div>
 
-            <button id="backToCategoriesBtn" class="primary-btn">
-                Back to Practice Categories
-            </button>
+            <div class="practice-complete-actions">
+                <button id="practiseAgainBtn" class="nav-action-btn">Practise Again</button>
+                <button id="backToCategoriesBtn" class="primary-btn">Back to Practice Categories</button>
+            </div>
         </div>
     `;
 
-    document
-        .getElementById("backToCategoriesBtn")
-        .addEventListener("click", () => {
-            window.location.reload();
-        });
+    // main.js owns moving between screens
+    const go = (name, detail) => () => document.dispatchEvent(new CustomEvent(name, { detail }));
+    document.getElementById("practiseAgainBtn").addEventListener("click", go("exam:practise-again", category));
+    document.getElementById("backToCategoriesBtn").addEventListener("click", go("exam:categories"));
 }
 
 // Export for keyboard navigation
