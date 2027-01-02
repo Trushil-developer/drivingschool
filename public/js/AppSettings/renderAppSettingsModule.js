@@ -104,6 +104,17 @@ window.renderAppSettingsModule = async function (tableWrap) {
                         <span class="as-slider"></span>
                     </label>
                 </div>
+                <div class="as-item" id="featureRow_vehicle_reminders">
+                    <div class="as-item-icon">🔔</div>
+                    <div class="as-item-info">
+                        <div class="as-item-title">My Vehicle Reminders</div>
+                        <div class="as-item-desc">Students, including past ones, can save their vehicles and get reminders for insurance, PUC, service, licence and EMI dates. When OFF, it is hidden in the app and no reminders are sent.</div>
+                    </div>
+                    <label class="as-toggle ${isOn('feature_vehicle_reminders') ? 'as-toggle--on' : ''}">
+                        <input type="checkbox" id="toggle_feature_vehicle_reminders" ${isOn('feature_vehicle_reminders') ? 'checked' : ''} ${serverError ? 'disabled' : ''}>
+                        <span class="as-slider"></span>
+                    </label>
+                </div>
             </div>
 
             <!-- Ads -->
@@ -234,6 +245,11 @@ window.renderAppSettingsModule = async function (tableWrap) {
     document.getElementById('toggle_feature_find_driver').addEventListener('change', async function () {
         this.closest('label').classList.toggle('as-toggle--on', this.checked);
         await updateSetting('feature_find_driver', this.checked);
+    });
+
+    document.getElementById('toggle_feature_vehicle_reminders').addEventListener('change', async function () {
+        this.closest('label').classList.toggle('as-toggle--on', this.checked);
+        await updateSetting('feature_vehicle_reminders', this.checked);
     });
 
     for (const { key } of AD_SWITCHES) {

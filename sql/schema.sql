@@ -784,6 +784,38 @@ CALL ensure_column('driver_hire_requests', 'updated_by_type',          "VARCHAR(
 CALL ensure_index('driver_hire_requests', 'idx_driver_hire_school_status', "KEY idx_driver_hire_school_status (school_id, status)");
 CALL ensure_index('driver_hire_requests', 'idx_driver_hire_student', "KEY idx_driver_hire_student (student_email)");
 
+-- "My Vehicle": a student's own vehicles and the dates they want reminding of
+-- (routes/vehicleReminders.js). due_day = day of the month first chosen, so a
+-- monthly reminder for the 31st returns to it after a shorter month.
+CREATE TABLE IF NOT EXISTS student_vehicles (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('student_vehicles', 'school_id',    "INT NOT NULL DEFAULT 1");
+CALL ensure_column('student_vehicles', 'booking_id',   "INT NOT NULL");
+CALL ensure_column('student_vehicles', 'kind',         "ENUM('car','bike') NOT NULL DEFAULT 'car'");
+CALL ensure_column('student_vehicles', 'name',         "VARCHAR(60) NOT NULL");
+CALL ensure_column('student_vehicles', 'number_plate', "VARCHAR(15) NULL");
+CALL ensure_column('student_vehicles', 'created_at',   "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_constraint('student_vehicles', 'fk_sv_booking', "CONSTRAINT fk_sv_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
+
+CREATE TABLE IF NOT EXISTS vehicle_reminders (
+    id INT NOT NULL AUTO_INCREMENT,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CALL ensure_column('vehicle_reminders', 'school_id',     "INT NOT NULL DEFAULT 1");
+CALL ensure_column('vehicle_reminders', 'booking_id',    "INT NOT NULL");
+CALL ensure_column('vehicle_reminders', 'vehicle_id',    "INT NULL");  -- NULL = not about one vehicle (licence)
+CALL ensure_column('vehicle_reminders', 'type',          "ENUM('insurance','puc','service','licence','emi','custom') NOT NULL");
+CALL ensure_column('vehicle_reminders', 'title',         "VARCHAR(60) NULL");  -- custom only
+CALL ensure_column('vehicle_reminders', 'due_date',      "DATE NOT NULL");
+CALL ensure_column('vehicle_reminders', 'due_day',       "TINYINT NOT NULL");
+CALL ensure_column('vehicle_reminders', 'repeat_months', "TINYINT NOT NULL DEFAULT 0");  -- 0 = once
+CALL ensure_column('vehicle_reminders', 'created_at',    "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
+CALL ensure_index('vehicle_reminders', 'idx_vr_due', "KEY idx_vr_due (due_date)");
+CALL ensure_constraint('vehicle_reminders', 'fk_vr_booking', "CONSTRAINT fk_vr_booking FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE");
+CALL ensure_constraint('vehicle_reminders', 'fk_vr_vehicle', "CONSTRAINT fk_vr_vehicle FOREIGN KEY (vehicle_id) REFERENCES student_vehicles (id) ON DELETE CASCADE");
+
 
 -- =============================================================================
 -- 5. STUDENT ACCOUNTS & ONLINE LEARNER'S-LICENCE EXAM
@@ -1086,6 +1118,8 @@ INSERT IGNORE INTO app_settings (`key`, value, label, description) VALUES
         'Drivers can submit leave requests from the app'),
     ('feature_find_driver',   'false', 'Find a Driver',
         'Customers can request a hired driver for their own car from the app. Off by default — turn on when ready to launch.'),
+    ('feature_vehicle_reminders', 'true', 'My Vehicle Reminders',
+        'Students can save their vehicles and get reminders for insurance, PUC, service, licence and EMI dates.'),
     ('feature_ads',           'false', 'All Ads (main switch)',
         'When OFF, no ads are shown anywhere in the mobile app.'),
     ('ads_home_banner',       'true',  'Home Page Banner',
